@@ -1,0 +1,18 @@
+# Local operational notes and private memos (never commit)
+best-practices/
+
+# Agent and engine runtime directories
+.agent/
+.formalizer/
+.lake/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Editor / OS clutter
+.DS_Store
+*.swp
+*~

@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""Synchronize compiled Lean declarations (`Deps.lean` + `Signatures.lean`) into SQLite.
+
+Computes `local_sorry`, `transitive_sorry` (proved outright), `on_target_path`, and
+classification (`proved_outright`, `proved`, `open`, `gap`, `standard-result`, `printed-false`).
+
+    python3 scripts/local/sync.py [--root .] [--no-build]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+SCRIPTS = HERE.parent
+sys.path.insert(0, str(SCRIPTS))
+sys.path.insert(0, str(HERE))
+import checks  # noqa: E402
+import db  # noqa: E402
+
+PAPER_RE = re.compile(r"Paper:\s*([^\n]+)")
+
+
+def classify(name: str, info: dict, has_transitive_sorry: bool) -> str:
+    doc = info.get("doc", "")
+    if not info.get("s"):
+        return "proved" if has_transitive_sorry else "proved_outright"
+    if re.search(r"^\s*Gap:", doc, re.M):
+        return "gap"
+    if re.search(r"^\s*(Standard result|Known in literature):", doc, re.M):
+        return "standard-result"
+    if "_Printed" in str(info.get("m", "")) or ".Printed." in name:
+        return "refutation-open"
+    return "open"
+
+
+def load_sig_hashes(root: Path, lib: str) -> dict[str, str]:
+    r = subprocess.run([str(root / "scripts" / "signatures.sh")], cwd=root, capture_output=True, text=True)
+    if r.returncode != 0:
+        return {}
+    out = {}
+    for line in r.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 3:
+            out[parts[1]] = parts[2]
+    return out
+
+
+def sync_repo(root: Path, lib: str = "", no_build: bool = False) -> dict:
+    db.init_db(root)
+    cfg = checks.load_config(root)
+    lib = lib or cfg.get("project", {}).get("lib_name") or "{{LIB}}"
+    targets = cfg.get("project", {}).get("target_declarations") or [f"{lib}.main_target"]
+
+    if not no_build:
+        r = subprocess.run(["lake", "build", lib, "Challenge", "Main"], cwd=root, capture_output=True, text=True)
+        if r.returncode != 0:
+            raise RuntimeError(f"lake build failed:\n{(r.stdout + r.stderr)[-2000:]}")
+
+    constants = checks.run_deps(root, lib)
+    rests = checks.compute_rests_on(constants, targets)
+    on_target = set(rests["reached_open"])
+    sig_hashes = load_sig_hashes(root, lib)
+
+    sys.setrecursionlimit(max(sys.getrecursionlimit(), 200000))
+    memo: dict[str, bool] = {}
+
+    def trans_sorry(n: str) -> bool:
+        if n in memo:
+            return memo[n]
+        memo[n] = False
+        d = constants.get(n)
+        if d is None:
+            return False
+        if d.get("s"):
+            memo[n] = True
+            return True
+        res = any(trans_sorry(x) for x in d.get("t", []) + d.get("v", []))
+        memo[n] = res
+        return res
+
+    now = db.utc_now()
+    conn = db.connect(root)
+    seen_keys: set[str] = set()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        for name, info in constants.items():
+            mod = str(info.get("m", ""))
+            if not mod.startswith(lib):
+                continue
+            if info.get("k") not in ("theorem", "def", "inductive", "opaque", "axiom"):
+                continue
+            file_path = mod.replace(".", "/") + ".lean"
+            decl_key = f"{file_path}::{name}"
+            seen_keys.add(decl_key)
+            local_s = 1 if info.get("s") else 0
+            trans_s = 1 if trans_sorry(name) else 0
+            cls = classify(name, info, bool(trans_s))
+            doc = info.get("doc", "")
+            pm = PAPER_RE.search(doc)
+            paper_ref = pm.group(1).strip() if pm else ""
+            rng = info.get("r") or [0]
+            conn.execute(
+                """
+                INSERT INTO declarations(
+                    decl_key, module, file_path, name, kind, line, stmt_hash,
+                    local_sorry, transitive_sorry, on_target_path, classification, paper_ref, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(decl_key) DO UPDATE SET
+                    module=excluded.module, file_path=excluded.file_path, name=excluded.name,
+                    kind=excluded.kind, line=excluded.line, stmt_hash=excluded.stmt_hash,
+                    local_sorry=excluded.local_sorry, transitive_sorry=excluded.transitive_sorry,
+                    on_target_path=excluded.on_target_path, classification=excluded.classification,
+                    paper_ref=excluded.paper_ref, updated_at=excluded.updated_at
+                """,
+                (
+                    decl_key, mod, file_path, name, info.get("k", "theorem"), int(rng[0]),
+                    sig_hashes.get(name, ""), local_s, trans_s, 1 if name in on_target else 0,
+                    cls, paper_ref, now,
+                ),
+            )
+        # Remove declarations that no longer exist on main
+        existing = {r["decl_key"] for r in conn.execute("SELECT decl_key FROM declarations")}
+        for gone in existing - seen_keys:
+            conn.execute("DELETE FROM declarations WHERE decl_key = ?", (gone,))
+        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True).stdout.strip()
+        if head:
+            db.set_meta(conn, "last_sync_sha", head)
+        conn.execute("COMMIT")
+        summary = db.status_summary(conn)
+    finally:
+        conn.close()
+    return summary
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description="Sync Lean declarations into SQLite.")
+    p.add_argument("--root", default=".")
+    p.add_argument("--lib", default="")
+    p.add_argument("--no-build", action="store_true")
+    args = p.parse_args(argv)
+    summary = sync_repo(Path(args.root).resolve(), args.lib, args.no_build)
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

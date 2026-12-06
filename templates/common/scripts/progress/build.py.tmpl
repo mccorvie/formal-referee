@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""Generate a self-contained static HTML progress dashboard for {{LIB}}.
+
+Reports BOTH `proved` (no local sorry) AND `proved outright` (zero transitive sorryAx),
+plus target dependency cutset and per-module breakdown. Appends snapshots to `history.jsonl`.
+
+    python3 scripts/progress/build.py [--root .] [--out .agent/progress/index.html] [--no-build]
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import datetime
+import html
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+SCRIPTS = HERE.parent
+sys.path.insert(0, str(SCRIPTS))
+import checks  # noqa: E402
+
+
+def git_head(root: Path) -> str:
+    r = subprocess.run(["git", "rev-parse", "--short=12", "HEAD"], cwd=root, capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else "unknown"
+
+
+def build_data(root: Path, lib: str, no_build: bool) -> dict:
+    if not no_build:
+        r = subprocess.run(["lake", "build", lib, "Challenge", "Main"], cwd=root, capture_output=True, text=True)
+        if r.returncode != 0:
+            raise RuntimeError(f"lake build failed:\n{(r.stdout + r.stderr)[-2000:]}")
+    cfg = checks.load_config(root)
+    targets = cfg.get("project", {}).get("target_declarations") or [f"{lib}.main_target"]
+    constants = checks.run_deps(root, lib)
+    rests = checks.compute_rests_on(constants, targets)
+    outright = checks.compute_outright(constants, lib)
+
+    by_mod: dict[str, dict[str, int]] = collections.defaultdict(
+        lambda: {"total": 0, "proved": 0, "open": 0, "gap": 0, "standard": 0}
+    )
+    for name, d in constants.items():
+        if d.get("k") != "theorem":
+            continue
+        mod = str(d.get("m", ""))
+        if not mod.startswith(lib):
+            continue
+        row = by_mod[mod]
+        row["total"] += 1
+        doc = d.get("doc", "")
+        if d.get("s"):
+            row["open"] += 1
+            if "Gap:" in doc:
+                row["gap"] += 1
+            if "Standard result:" in doc or "Known in literature:" in doc:
+                row["standard"] += 1
+        else:
+            row["proved"] += 1
+
+    return {
+        "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+        "commit": git_head(root),
+        "lib": lib,
+        "paper_title": cfg.get("project", {}).get("paper_title", "{{PAPER_TITLE}}"),
+        "outright": outright,
+        "rests_on": rests,
+        "modules": [{"module": m, **stats} for m, stats in sorted(by_mod.items())],
+    }
+
+
+def render_html(data: dict) -> str:
+    tpl = (HERE / "template.html").read_text(encoding="utf-8")
+    o = data["outright"]
+    r = data["rests_on"]
+    mod_rows = []
+    for m in data["modules"]:
+        pct = (100.0 * m["proved"] / m["total"]) if m["total"] else 100.0
+        mod_rows.append(
+            f"<tr><td><code>{html.escape(m['module'])}</code></td>"
+            f"<td>{m['proved']}/{m['total']} ({pct:.0f}%)</td>"
+            f"<td>{m['open']}</td><td>{m['gap']}</td><td>{m['standard']}</td></tr>"
+        )
+    cutset_items = "".join(f"<li><code>{html.escape(n)}</code></li>" for n in r["reached_open"]) or "<li><em>None — target theorems are sorry-free!</em></li>"
+    carriers = "".join(
+        f"<li><code>{html.escape(n)}</code> ({cnt} proved theorems depend on it)</li>"
+        for n, cnt in o["top_open_carriers"][:8]
+    ) or "<li><em>None</em></li>"
+
+    repl = {
+        "__TITLE__": html.escape(f"{data['lib']} — Progress ({data['paper_title']})"),
+        "__COMMIT__": html.escape(data["commit"]),
+        "__GENERATED_AT__": html.escape(data["generated_at"]),
+        "__PROVED__": str(o["proved"]),
+        "__PROVED_OUTRIGHT__": str(o["proved_outright"]),
+        "__RESTING_ON_OPEN__": str(o["proved_resting_on_open"]),
+        "__OPEN__": str(o["open"]),
+        "__TOTAL__": str(o["theorems_total"]),
+        "__TARGET_OPEN__": str(len(r["reached_open"])),
+        "__CUTSET_ITEMS__": cutset_items,
+        "__CARRIER_ITEMS__": carriers,
+        "__MODULE_ROWS__": "\n".join(mod_rows),
+        "__DATA_JSON__": json.dumps(data).replace("</", "<\\/"),
+    }
+    for k, v in repl.items():
+        tpl = tpl.replace(k, v)
+    return tpl
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description="Build static HTML progress map.")
+    p.add_argument("--root", default=".")
+    p.add_argument("--lib", default="{{LIB}}")
+    p.add_argument("--out", default=".agent/progress/index.html")
+    p.add_argument("--no-build", action="store_true")
+    args = p.parse_args(argv)
+
+    root = Path(args.root).resolve()
+    data = build_data(root, args.lib, args.no_build)
+    out_path = Path(args.out) if Path(args.out).is_absolute() else root / args.out
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(render_html(data), encoding="utf-8")
+
+    hist = out_path.parent / "history.jsonl"
+    snap = {
+        "ts": data["generated_at"],
+        "commit": data["commit"],
+        "proved": data["outright"]["proved"],
+        "proved_outright": data["outright"]["proved_outright"],
+        "open": data["outright"]["open"],
+        "target_open": len(data["rests_on"]["reached_open"]),
+    }
+    with hist.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(snap) + "\n")
+    print(f"Wrote {out_path} (commit {data['commit']}, proved={snap['proved']}, outright={snap['proved_outright']}, open={snap['open']})")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,36 @@
+# Switch operational phases in one place rather than editing scripts.
+# Valid active_phase values: "digest", "flood", "tail", "edition".
+
+active_phase = "digest"
+
+[phases.digest]
+auto_merge = false
+pre_merge_review = true
+allow_splits = false
+default_prover_role = "digester"
+max_concurrent_agents = 8
+notes = "Settle shared definitions and standing hypotheses first; review every section before merge."
+
+[phases.flood]
+auto_merge = true
+pre_merge_review = false
+allow_splits = false
+default_prover_role = "sweeper"
+max_concurrent_agents = 16
+notes = "Bottom-up cluster sweeps (5–15 proofs/file, 1 worker/file); machine-merge hash-unchanged proofs."
+
+[phases.tail]
+auto_merge = false
+pre_merge_review = true
+allow_splits = true
+default_prover_role = "prover"
+max_concurrent_agents = 8
+notes = "Hard tail: strongest model per open statement; splits reviewed as statements; gap tripwire strict."
+
+[phases.edition]
+auto_merge = false
+pre_merge_review = true
+allow_splits = false
+default_prover_role = "comparer"
+max_concurrent_agents = 12
+notes = "v1->v2 edition move: mechanical concordance -> comparer + check -> shared defs -> section restate -> port."

@@ -1,0 +1,16 @@
+module
+
+/-!
+Shared definitions needed to state the target theorems in `Challenge.lean`.
+Keep this file minimal and dependency-light so `Challenge.lean` is easy for human
+referees to audit.
+-/
+
+@[expose] public section
+
+namespace {{LIB}}
+
+/-- Placeholder target proposition. Replace on Day 0 with the manuscript's main statement. -/
+def TargetStatement : Prop := True
+
+end {{LIB}}

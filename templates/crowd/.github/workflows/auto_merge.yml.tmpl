@@ -1,0 +1,45 @@
+name: Auto-merge
+
+on:
+  workflow_run:
+    workflows: ["PR check"]
+    types: [completed]
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run without merging'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: read
+
+concurrency:
+  group: auto-merge
+  cancel-in-progress: false
+
+jobs:
+  merge:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Evaluate and merge verified plain-proof PRs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          AUTOMERGE_ENABLED: ${{ vars.AUTOMERGE_ENABLED || 'false' }}
+        run: |
+          extra=()
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            extra+=(--dry-run)
+          fi
+          python3 scripts/crowd/auto_merge.py --repo "$GH_REPO" "${extra[@]}"

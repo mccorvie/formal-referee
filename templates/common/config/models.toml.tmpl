@@ -1,0 +1,109 @@
+# Role -> (provider, model, effort, chunk_size, timeout_minutes, budget_pool) mapping.
+# Change providers/models here without touching scripts.
+#
+# Tips (see README.md "Optimal Agent Mix"):
+# - Keep `integrator` in a separate `budget_pool` from worker fan-outs.
+# - Use a DIFFERENT model family for `reviewer` than for `digester`.
+# - Set `chunk_size` per model: 8–15 for strong hosted Lean provers (Sol/Astra/Neon);
+#   1–3 for smaller or local specialized provers (e.g. Goedel-Prover-V3 via `custom`).
+
+[defaults]
+provider = "codex"
+model = "gpt-6.2-sol"
+effort = "xhigh"
+chunk_size = 10
+timeout_minutes = 120
+budget_pool = "fanout"
+
+[roles.integrator]
+provider = "claude"
+model = "claude-fable-5-2"
+effort = "high"
+chunk_size = 1
+timeout_minutes = 0
+budget_pool = "orchestrator"
+
+[roles.digester]
+provider = "codex"
+model = "gpt-6.2-astra"
+effort = "xhigh"
+chunk_size = 1
+timeout_minutes = 120
+budget_pool = "fanout"
+
+[roles.reviewer]
+# Different model family from digester for independent blind-spot coverage.
+provider = "agy"
+model = "gemini-4-neon-xhigh"
+effort = "xhigh"
+chunk_size = 1
+timeout_minutes = 60
+budget_pool = "review"
+
+[roles.refuter]
+provider = "codex"
+model = "gpt-6.2-astra"
+effort = "xhigh"
+chunk_size = 1
+timeout_minutes = 60
+budget_pool = "review"
+
+[roles.sweeper]
+provider = "codex"
+model = "gpt-6.2-sol"
+effort = "xhigh"
+chunk_size = 10
+timeout_minutes = 180
+budget_pool = "fanout"
+
+[roles.prover]
+provider = "codex"
+model = "gpt-6.2-astra"
+effort = "xhigh"
+chunk_size = 1
+timeout_minutes = 120
+budget_pool = "fanout"
+
+[roles.fixer]
+provider = "codex"
+model = "gpt-6.2-astra"
+effort = "xhigh"
+chunk_size = 1
+timeout_minutes = 45
+budget_pool = "fixer-reserve"
+
+[roles.porter]
+provider = "codex"
+model = "gpt-6.2-sol"
+effort = "xhigh"
+chunk_size = 10
+timeout_minutes = 120
+budget_pool = "fanout"
+
+[roles.scout]
+provider = "codex"
+model = "gpt-6.2-sol"
+effort = "high"
+chunk_size = 1
+timeout_minutes = 45
+budget_pool = "fanout"
+
+[roles.comparer]
+provider = "codex"
+model = "gpt-6.2-astra"
+effort = "xhigh"
+chunk_size = 1
+timeout_minutes = 180
+budget_pool = "fanout"
+
+[roles.comparer_check]
+provider = "agy"
+model = "gemini-4-neon-xhigh"
+effort = "xhigh"
+chunk_size = 1
+timeout_minutes = 120
+budget_pool = "review"
+
+# Example custom provider hook (e.g., future local specialized prover such as Goedel-Prover-V3):
+# [providers.custom]
+# command_template = "my-local-prover --worktree {worktree} --prompt-file {prompt_file} --model {model}"

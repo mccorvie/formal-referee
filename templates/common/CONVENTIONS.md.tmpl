@@ -1,0 +1,31 @@
+# Mathematical Conventions Registry (`{{LIB}}`)
+
+Single source of truth for project-wide mathematical choices in **{{PAPER_TITLE}}**.
+Every digester and reviewer reads this file before writing or auditing statements so that
+objects, signs, normalizations, and topologies match across all chapters.
+
+## 1. Global Choices & Normalizations
+
+| Concept | Manuscript Convention (Item, Page) | Canonical Lean Declaration | Notes / Deviations |
+|---|---|---|---|
+| *(example)* Fourier transform sign | *e.g., Def 1.2, p. 14* | `{{LIB}}.fourierTransform` | *Document any sign/factor choice here* |
+| *(example)* Haar measure normalization | *e.g., §2.1, p. 31* | `{{LIB}}.canonicalHaar` | *Fixed once; never leave arbitrary* |
+
+## 2. Non-Default Topologies, Uniformities, and Bornologies
+
+List every type carrying a non-default topology/uniformity so `InstanceAudit.lean` and reviewers
+can verify that no statement accidentally uses the subtype or pointwise default topology.
+
+| Space | Carrier Type | Intended Topology Declaration | Default Topology Risk |
+|---|---|---|---|
+| *(example)* Function space | `Submodule ℂ (X → ℂ)` | `{{LIB}}.instLCTVSTopology` | Subtype of pointwise convergence |
+
+## 3. Shared Definitions Settled in Phase 0
+
+Definitions used across two or more chapters must be settled and reviewed *before* section
+digesters fan out. If a shared definition changes normalization in a later edition, **every
+statement using it must be re-read, not merely recompiled**.
+
+| Shared Definition | Module | Status | Downstream Chapters |
+|---|---|---|---|
+| *(fill in during Phase 0)* | | | |

@@ -1,0 +1,398 @@
+#!/usr/bin/env python3
+"""Check a crowdsourced pull request against `main` in an offline sandbox and emit a verdict.
+
+    python3 scripts/crowd/verdict.py --work DIR --base SHA --head SHA [--pr N]
+        [--out DIR] [--base-signatures FILE] [--no-sandbox]
+
+Verdicts:
+  merge  plain proof change: merges cleanly, passes lint/coercion/ModuleSystem/Axioms/AbbrevSizes,
+         leaves all existing statements unchanged, adds no sorry, closes no recorded gap
+  read   builds and passes soundness/statement checks, but needs integrator/owner review
+         (split adding sorry, new file/def, outside library, or closes a recorded `Gap:`)
+  fail   fails merge, lint, import-all, coercion, build, ModuleSystem, Axioms, AbbrevSizes,
+         sorry-in-defs, or mutates an existing statement
+  error  checker or main itself failed; not the PR's fault
+
+Exit codes: 0 for merge/read, 1 for fail, 2 for error.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import tomllib
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+TOOLS = HERE.parent.parent
+sys.path.insert(0, str(HERE))
+import gap_tripwire  # noqa: E402
+import plain_proof  # noqa: E402
+
+LIB = "{{LIB}}"
+SHA = re.compile(r"[0-9a-f]{40}")
+SORRY_WARNING = re.compile(rf"^warning: ({re.escape(LIB)}/\S+\.lean):\d+:\d+: declaration uses `sorry`\s*$", re.M)
+SIGNATURE_LINE = re.compile(
+    r"(theorem|def|opaque|axiom|inductive|constructor|recursor|quot) (\S+) \d+( \d+)?( SORRY)?"
+)
+BUILD_MINUTES = 45
+BUILD_TARGETS = (LIB, "Challenge", "Main")
+
+
+class Stop(Exception):
+    def __init__(self, verdict: str, reasons: list[str], log: str = "") -> None:
+        super().__init__(verdict)
+        self.verdict, self.reasons, self.log = verdict, reasons, log
+
+
+def run(cmd: list[str], cwd: Path | None = None, timeout: int | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        cmd, cwd=cwd, timeout=timeout, text=True,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+    )
+
+
+def parse_sizes(text: str) -> dict[str, int]:
+    sizes: dict[str, int] = {}
+    for line in text.split("\n"):
+        fields = line.split("\t")
+        if len(fields) >= 3 and fields[2].isdigit():
+            sizes[fields[0]] = int(fields[2])
+    return sizes
+
+
+def compare_sigs(base: str, head: str) -> tuple[list[str], list[str], list[str], list[str]]:
+    def table(text: str) -> tuple[dict[str, list[str]], list[str]]:
+        rows: dict[str, list[str]] = {}
+        bad: list[str] = []
+        for line in text.split("\n"):
+            if not line:
+                continue
+            m = SIGNATURE_LINE.fullmatch(line)
+            if m:
+                rows.setdefault(m.group(2), []).append(line)
+            else:
+                bad.append(line)
+        return rows, bad
+
+    old, _ = table(base)
+    new, bad = table(head)
+    changed = sorted(n for n in old if n in new and old[n] != new[n])
+    removed = sorted(n for n in old if n not in new)
+    added = sorted(n for n in new if n not in old and any(not l.startswith("theorem ") for l in new[n]))
+    return changed, removed, added, bad
+
+
+def sorry_counts(log: str) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for path in SORRY_WARNING.findall(log):
+        counts[path] = counts.get(path, 0) + 1
+    return counts
+
+
+class Check:
+    def __init__(self, work: Path, base: str, head: str, use_sandbox: bool = True) -> None:
+        self.work = work.resolve()
+        self.base = base
+        self.head = head
+        self.use_sandbox = use_sandbox
+        self.sandbox = str(TOOLS / "scripts" / "crowd" / "sandbox.sh")
+        self.merge_base = ""
+        self.files: list[str] = []
+        cfg_path = TOOLS / "config" / "project.toml"
+        cfg = tomllib.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else {}
+        self.abbrev_fail = int(cfg.get("guards", {}).get("abbrev_fail_nodes", 1_000_000))
+        self.forbidden_sources = cfg.get("provenance", {}).get("forbidden_substrings") or []
+
+    def git(self, *args: str, check: bool = True, text: bool = True) -> subprocess.CompletedProcess:
+        cmd = [
+            "git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+            "-c", "user.name=ci", "-c", "user.email=ci@invalid", *args,
+        ]
+        res = subprocess.run(cmd, cwd=self.work, stdin=subprocess.DEVNULL, capture_output=True, text=text)
+        if check and res.returncode:
+            raise Stop("error", [f"git {args[0]} failed"], str(res.stderr)[-2000:])
+        return res
+
+    def lake(self, *cmd: str, timeout: int | None = None, sandboxed: bool = True, quiet: bool = False) -> tuple[int | None, str]:
+        prefix = [self.sandbox, str(self.work), str(TOOLS), "--"] if (sandboxed and self.use_sandbox) else []
+        try:
+            r = subprocess.run(
+                [*prefix, *cmd], cwd=self.work, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE if quiet else subprocess.STDOUT, timeout=timeout,
+            )
+        except subprocess.TimeoutExpired as late:
+            return None, (late.stdout or b"").decode("utf-8", "replace")
+        if quiet and r.returncode:
+            return r.returncode, (r.stdout + r.stderr).decode("utf-8", "replace")
+        return r.returncode, r.stdout.decode("utf-8", "replace")
+
+    def changed_files(self) -> list[dict]:
+        if self.git("rev-parse", "HEAD").stdout.strip() != self.base:
+            raise Stop("error", ["worktree is not at --base"])
+        found = self.git("merge-base", self.base, self.head, check=False)
+        if found.returncode:
+            raise Stop("fail", ["PR shares no history with main"])
+        self.merge_base = found.stdout.strip()
+        raw = self.git("diff", "--raw", "-z", "--no-renames", "--no-abbrev", self.merge_base, self.head, text=False).stdout.split(b"\0")
+        entries = []
+        for meta, path in zip(raw[0::2], raw[1::2]):
+            old_mode, new_mode, old_sha, new_sha, status = meta.decode("ascii").lstrip(":").split()
+            entries.append(dict(
+                path=path.decode("utf-8", "backslashreplace"), status=status,
+                old_mode=old_mode, new_mode=new_mode, old=old_sha, new=new_sha,
+            ))
+        if not entries:
+            raise Stop("read", ["PR changes no files"])
+        self.files = [e["path"] for e in entries]
+        outside = [
+            e["path"] for e in entries
+            if not (
+                plain_proof.library_file(e["path"])
+                and e["status"] in ("A", "M", "D")
+                and e["old_mode"] in ("100644", "000000")
+                and e["new_mode"] in ("100644", "000000")
+            )
+        ]
+        if outside:
+            raise Stop("read", [f"touches files outside {LIB}/ ({', '.join(outside[:8])}): not built automatically"])
+        return entries
+
+    def blob(self, sha: str) -> bytes | None:
+        size = int(self.git("cat-file", "-s", sha).stdout)
+        if size > plain_proof.MAX_FILE_BYTES:
+            return None
+        return self.git("cat-file", "blob", sha, text=False).stdout
+
+    def modules(self) -> list[str]:
+        found = []
+        base = self.work / LIB
+        if not base.is_dir():
+            return []
+        for p in sorted(base.rglob("*.lean")):
+            if "External" in p.parts:
+                continue
+            found.append(".".join(p.relative_to(self.work).with_suffix("").parts))
+        return found
+
+    def signatures(self, sandboxed: bool = True) -> tuple[str | None, str]:
+        mods = self.modules()
+        if not mods:
+            return "", ""
+        st, out = self.lake(
+            "lake", "env", "lean", "--run", str(TOOLS / "scripts" / "lean" / "Signatures.lean"),
+            "--all", *mods, timeout=1200, sandboxed=sandboxed, quiet=True,
+        )
+        return (out if st == 0 else None), out
+
+    def synonym_sizes(self, sandboxed: bool = True) -> dict[str, int] | None:
+        mods = self.modules()
+        if not mods:
+            return {}
+        st, out = self.lake(
+            "lake", "env", "lean", "--run", str(TOOLS / "scripts" / "lean" / "AbbrevSizes.lean"),
+            "--min", str(self.abbrev_fail), *mods, timeout=300, sandboxed=sandboxed, quiet=True,
+        )
+        return parse_sizes(out) if st == 0 else None
+
+
+def decide(check: Check, supplied_base: str | None) -> None:
+    entries = check.changed_files()
+    held: list[str] = []
+    file_pairs: list[tuple[str, bytes, bytes]] = []
+    for e in entries:
+        if e["status"] == "A":
+            held.append(f"new file {e['path']}")
+            new_b = check.blob(e["new"])
+            if new_b and re.search(rb"(?<![A-Za-z0-9_])sorry(?![A-Za-z0-9_])", new_b):
+                held.append(f"{e['path']}: adds a `sorry`")
+        elif e["status"] == "D":
+            held.append(f"deletes {e['path']}")
+        else:
+            old_b, new_b = check.blob(e["old"]), check.blob(e["new"])
+            if old_b is None or new_b is None:
+                held.append(f"{e['path']} exceeds max size")
+                continue
+            file_pairs.append((e["path"], old_b, new_b))
+            # Gap-closing tripwire: any PR removing sorry from a `Gap:` declaration must be read by owner!
+            closed_gaps = gap_tripwire.closed_gaps_between_blobs(
+                old_b.decode("utf-8", "replace"), new_b.decode("utf-8", "replace")
+            )
+            if closed_gaps:
+                held.append(f"TRIPWIRE: closes recorded Gap(s) in {e['path']}: {', '.join(closed_gaps)}")
+
+    held += plain_proof.classify_change(file_pairs)
+
+    # Provenance substring scan
+    if check.forbidden_sources:
+        diff_txt = check.git("diff", "-U0", check.merge_base, check.head).stdout
+        added_lines = "\n".join(l[1:] for l in diff_txt.splitlines() if l.startswith("+") and not l.startswith("+++"))
+        for bad in check.forbidden_sources:
+            if bad and bad.lower() in added_lines.lower():
+                raise Stop("fail", [f"matches disallowed provenance source: {bad!r}"])
+
+    # Pre-build lint & coercion scan on PR files in temp dir
+    with tempfile.TemporaryDirectory() as tmp:
+        (Path(tmp) / LIB).mkdir()
+        for e in entries:
+            if e["status"] == "D":
+                continue
+            data = check.blob(e["new"])
+            if data is None:
+                continue
+            dst = Path(tmp) / e["path"]
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(data)
+        lr = run([str(TOOLS / "scripts" / "lint.sh"), tmp])
+        if lr.returncode == 1:
+            raise Stop("fail", ["lint failed on PR files"], lr.stdout)
+        if lr.returncode != 0:
+            raise Stop("error", ["lint could not run"], lr.stdout)
+        cr = run([sys.executable, str(TOOLS / "scripts" / "coercion_scan.py"), tmp])
+        if cr.returncode != 0:
+            raise Stop("fail", ["suspect lattice coercion to Set found (see AGENTS.md)"], cr.stdout)
+
+    # Probe clean merge & check `import all` without modifying worktree
+    probe = check.git("merge-tree", "--write-tree", "--no-messages", check.base, check.head, check=False)
+    if probe.returncode == 1:
+        raise Stop("fail", ["does not merge cleanly into main; merge main and resolve conflicts"])
+    candidate = probe.stdout.strip()
+    if probe.returncode or not SHA.fullmatch(candidate):
+        raise Stop("error", ["could not compute candidate merge tree"], probe.stderr)
+
+    imp = run(
+        ["lean", "--run", str(TOOLS / "scripts" / "lean" / "CheckImportAll.lean"), "--lib", LIB, check.base, candidate],
+        cwd=check.work, timeout=60,
+    )
+    if imp.returncode == 3:
+        raise Stop("fail", ["adds `import all` (forbidden; expose lemmas cleanly)"], imp.stdout)
+    if imp.returncode == 4:
+        raise Stop("fail", ["invalid Lean import header"], imp.stdout)
+    if imp.returncode != 0:
+        raise Stop("error", ["CheckImportAll error"], imp.stdout)
+
+    # Build base state
+    st, base_log = check.lake("lake", "build", *BUILD_TARGETS, timeout=BUILD_MINUTES * 60, sandboxed=False)
+    if st != 0:
+        raise Stop("error", ["main itself failed to build"], base_log)
+    base_sizes = check.synonym_sizes(sandboxed=False) or {}
+    if supplied_base is not None:
+        base_dump = supplied_base
+    else:
+        base_dump, err_out = check.signatures(sandboxed=False)
+        if base_dump is None:
+            raise Stop("error", ["base signature dump failed"], err_out)
+
+    # Merge candidate into worktree and build in sandbox
+    m_res = check.git("merge", "--no-commit", "--no-ff", check.head, check=False)
+    if m_res.returncode:
+        check.git("merge", "--abort", check=False)
+        raise Stop("fail", ["does not merge cleanly into main"], m_res.stdout + m_res.stderr)
+
+    # Full post-merge lint + build + ModuleSystem + Axioms + AbbrevSizes + Signatures
+    lr2 = run([str(TOOLS / "scripts" / "lint.sh"), str(check.work)])
+    if lr2.returncode != 0:
+        raise Stop("fail", ["post-merge lint failed"], lr2.stdout)
+
+    st2, log = check.lake("lake", "build", *BUILD_TARGETS, timeout=BUILD_MINUTES * 60, sandboxed=True)
+    if st2 is None:
+        raise Stop("fail", [f"build timed out after {BUILD_MINUTES}m"], log)
+    if st2 != 0:
+        raise Stop("fail", ["does not build on top of main"], log)
+
+    ms_st, ms_out = check.lake(
+        "lake", "env", "lean", "--run", str(TOOLS / "scripts" / "lean" / "ModuleSystem.lean"), "--lib", LIB,
+        timeout=120, sandboxed=True,
+    )
+    if ms_st != 0:
+        raise Stop("fail", ["ModuleSystem audit failed (every library file must start with `module`)"], ms_out)
+
+    ax_st, ax_out = check.lake(
+        "lake", "env", "lean", "--run", str(TOOLS / "scripts" / "lean" / "Axioms.lean"), "--lib", LIB, "--allow-sorry",
+        timeout=300, sandboxed=True,
+    )
+    if ax_st != 0:
+        raise Stop("fail", ["Axioms / duplicate-declaration audit failed"], ax_out)
+
+    head_dump, out = check.signatures(sandboxed=True)
+    if head_dump is None:
+        raise Stop("fail", ["signature dump failed after build"], out)
+    head_sizes = check.synonym_sizes(sandboxed=True) or {}
+
+    changed, removed, added, bad = compare_sigs(base_dump, head_dump)
+    private = sorted(n for n in changed + removed if n.startswith("_private."))
+    changed = [n for n in changed if not n.startswith("_private.")]
+    removed = [n for n in removed if not n.startswith("_private.")]
+    failures: list[str] = []
+    if changed:
+        failures.append("changes existing statements or definitions: " + ", ".join(changed[:12]))
+    if removed:
+        failures.append("removes existing declarations: " + ", ".join(removed[:12]))
+    already = {l.split(" ")[1] for l in base_dump.split("\n") if l.endswith(" SORRY")}
+    sorry_defs = sorted({l.split(" ")[1] for l in head_dump.split("\n") if l.endswith(" SORRY")} - already)
+    if sorry_defs:
+        failures.append("sorry inside definition or statement: " + ", ".join(sorry_defs[:12]))
+    grown = sorted(n for n, sz in head_sizes.items() if sz >= check.abbrev_fail and sz > base_sizes.get(n, 0))
+    if grown:
+        failures.append(f"oversized abbrev type synonyms (>={check.abbrev_fail} nodes): " + ", ".join(grown[:12]))
+    if failures:
+        raise Stop("fail", failures, log)
+
+    if private:
+        held.append("changes/removes private definitions: " + ", ".join(private[:12]))
+    if added:
+        held.append("adds non-theorem declarations: " + ", ".join(added[:12]))
+    if bad:
+        held.append("malformed signature dump lines")
+    before_s, after_s = sorry_counts(base_log), sorry_counts(log)
+    more = sorted(p for p in after_s if after_s[p] > before_s.get(p, 0))
+    if more:
+        held.append("increases sorry count in: " + ", ".join(more[:12]))
+    if held:
+        raise Stop("read", held, log)
+    raise Stop("merge", [], log)
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description="Check a pull request and produce verdict.json + summary.md.")
+    p.add_argument("--work", required=True)
+    p.add_argument("--base", required=True)
+    p.add_argument("--head", required=True)
+    p.add_argument("--pr", type=int, default=0)
+    p.add_argument("--out", default="")
+    p.add_argument("--base-signatures", default="")
+    p.add_argument("--no-sandbox", action="store_true", help="Disable bwrap (trusted local tests only).")
+    args = p.parse_args(argv)
+
+    out_dir = Path(args.out) if args.out else Path(args.work) / ".agent" / "verdict"
+    try:
+        if not (SHA.fullmatch(args.base) and SHA.fullmatch(args.head)):
+            raise Stop("error", ["--base and --head must be 40-char git SHAs"])
+        supplied = Path(args.base_signatures).read_text(encoding="utf-8") if args.base_signatures else None
+        decide(Check(Path(args.work), args.base, args.head, use_sandbox=not args.no_sandbox), supplied)
+    except Stop as stop:
+        verdict, reasons, log = stop.verdict, stop.reasons, stop.log
+    except Exception as exc:
+        verdict, reasons, log = "error", [f"unexpected checker error: {type(exc).__name__}"], repr(exc)
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    data = {"schema": 1, "verdict": verdict, "pr": args.pr, "head_sha": args.head, "base_sha": args.base, "reasons": reasons}
+    (out_dir / "verdict.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    summary = [f"## Verdict: `{verdict}`", "", f"Head `{args.head[:12]}` vs `main` `{args.base[:12]}`."]
+    if reasons:
+        summary += ["", "```", *reasons[:30], "```"]
+    if log and verdict in ("fail", "error"):
+        summary += ["", "<details><summary>Output tail</summary>", "", "```", log[-4000:], "```", "</details>"]
+    (out_dir / "summary.md").write_text("\n".join(summary) + "\n", encoding="utf-8")
+    print(f"verdict: {verdict}")
+    for r in reasons:
+        print(f"  {r}")
+    return {"merge": 0, "read": 0, "fail": 1}.get(verdict, 2)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Formal-Referee Errata Entry",
+  "type": "object",
+  "required": ["id", "chapter", "item", "page", "kind", "summary", "evidence"],
+  "properties": {
+    "id": { "type": "string", "pattern": "^[A-Z]-?[0-9]+$" },
+    "chapter": { "type": "string" },
+    "item": { "type": "string" },
+    "page": { "type": ["integer", "string"] },
+    "kind": {
+      "type": "string",
+      "enum": ["false-as-printed", "imprecise", "gap", "formalization-error", "standard-result"]
+    },
+    "summary": { "type": "string" },
+    "evidence": { "type": "string" },
+    "checked_by": { "type": "array", "items": { "type": "string" } },
+    "settlement_wording": { "type": "string" },
+    "lean_names": { "type": "array", "items": { "type": "string" } },
+    "refutation_name": { "type": "string" },
+    "withdrawn": { "type": "boolean" }
+  }
+}

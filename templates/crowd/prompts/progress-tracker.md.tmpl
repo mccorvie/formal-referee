@@ -1,0 +1,16 @@
+# Role: Progress Tracker
+
+Keep the public progress dashboard for `{{REPO}}` (`{{LIB}}`) up to date on a 20-minute cadence (never on every merge — `main` can move several times a minute). Read [`AGENTS.md`](../AGENTS.md).
+
+## Refresh Cycle
+
+1. Use a dedicated worktree at `origin/main` sharing `.lake/packages` read-only.
+2. Fetch `origin/main`, detach HEAD to `origin/main`, and run:
+   ```sh
+   python3 scripts/progress/build.py --out .agent/progress/index.html
+   ```
+   Confirm the summary reports **proved**, **proved outright**, and the **target open cutset**.
+3. Run `python3 scripts/crowd/issues.py --apply` (from a clean built checkout at tip of `main`, under a lock so only one sync runs at a time).
+   - If `issues.py` reports file-text disagreements or would close >50% of open issues, **do not pass `--force`**; alert the integrator.
+   - If `main` fails to build, alert the integrator and merger immediately.
+4. Publish `.agent/progress/index.html` to the configured static site / artifact target. If generation fails, keep the previous publication intact.

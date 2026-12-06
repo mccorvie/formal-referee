@@ -1,0 +1,302 @@
+#!/usr/bin/env python3
+"""Computed landing checks using one single `Deps.lean` invocation.
+
+Generalizes `rests_on.py`, `statement_closure.py`, `outright.py`, and adds a "too-easy proof"
+scanner (flagging 1-line `rfl`/`Homeomorph.refl` proofs of paper theorems that may indicate a
+vacuous type ascription).
+
+    python3 scripts/checks.py --work DIR [--old-sigs OLD] [--new-sigs NEW] [--out JSON]
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import json
+import re
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+LIB = "{{LIB}}"
+TRIVIAL_PROOF = re.compile(r"^\s*(?:by\s+)?(?:rfl|trivial|Homeomorph\.refl\b|Equiv\.refl\b|exact\s+rfl)\s*$")
+
+
+def load_config(work: Path) -> dict:
+    cfg = work / "config" / "project.toml"
+    if cfg.is_file():
+        return tomllib.loads(cfg.read_text(encoding="utf-8"))
+    return {}
+
+
+def list_modules(work: Path, lib: str) -> list[str]:
+    base = work / lib
+    if not base.is_dir():
+        return []
+    mods = []
+    for f in sorted(base.rglob("*.lean")):
+        if "External" in f.parts:
+            continue
+        rel = f.relative_to(work).with_suffix("")
+        mods.append(".".join(rel.parts))
+    return mods
+
+
+def run_deps(work: Path, lib: str) -> dict[str, dict]:
+    mods = list_modules(work, lib)
+    for extra in ("Statements", "Challenge", "Main"):
+        if (work / f"{extra}.lean").is_file():
+            mods.append(extra)
+    if not mods:
+        return {}
+    out = subprocess.run(
+        ["lake", "env", "lean", "--run", str(work / "scripts" / "lean" / "Deps.lean"), *mods],
+        cwd=work,
+        capture_output=True,
+        text=True,
+    )
+    if out.returncode != 0:
+        raise RuntimeError(f"Deps.lean failed:\n{out.stderr[-2000:]}")
+    constants: dict[str, dict] = {}
+    for line in out.stdout.splitlines():
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        constants[d["n"]] = d
+    return constants
+
+
+def compute_rests_on(constants: dict[str, dict], targets: list[str]) -> dict:
+    resolved = [t for t in targets if t in constants]
+    if not resolved:
+        # Fallback: match by suffix
+        suffixes = {t.split(".")[-1] for t in targets}
+        resolved = sorted(n for n in constants if n.split(".")[-1] in suffixes)
+    seen: set[str] = set()
+    stack: list[tuple[str, str | None]] = [(t, None) for t in resolved]
+    open_reached: list[str] = []
+    parent: dict[str, str | None] = {}
+    while stack:
+        n, p = stack.pop()
+        if n in seen or n not in constants:
+            continue
+        seen.add(n)
+        parent[n] = p
+        d = constants[n]
+        if d.get("s"):
+            open_reached.append(n)
+        for dep in d.get("t", []) + d.get("v", []):
+            stack.append((dep, n))
+
+    def trace(name: str) -> list[str]:
+        chain = []
+        cur: str | None = name
+        while cur:
+            chain.append(cur)
+            cur = parent.get(cur)
+        return chain
+
+    all_open = sorted(n for n, d in constants.items() if d.get("s"))
+    return {
+        "targets": resolved,
+        "reached_count": len(seen),
+        "reached_open": sorted(open_reached),
+        "paths": {n: trace(n) for n in sorted(open_reached)},
+        "all_open_count": len(all_open),
+    }
+
+
+def compute_statement_closure(
+    constants: dict[str, dict], targets: list[str], old_sigs: Path | None, new_sigs: Path | None
+) -> dict:
+    resolved = [t for t in targets if t in constants]
+    if not resolved:
+        suffixes = {t.split(".")[-1] for t in targets}
+        resolved = sorted(n for n in constants if n.split(".")[-1] in suffixes)
+    seen: set[str] = set()
+    stack = [x for r in resolved for x in constants[r].get("t", [])]
+    while stack:
+        n = stack.pop()
+        if n in seen or n not in constants:
+            continue
+        seen.add(n)
+        d = constants[n]
+        stack.extend(d.get("t", []))
+        if d.get("k") != "theorem":
+            stack.extend(d.get("v", []))
+
+    changed: list[dict] = []
+    if old_sigs and new_sigs and old_sigs.is_file() and new_sigs.is_file():
+        def load_sig(p: Path) -> dict[str, str]:
+            tbl = {}
+            for line in p.read_text(encoding="utf-8").splitlines():
+                parts = line.split()
+                if len(parts) >= 3:
+                    tbl[parts[1]] = line.strip()
+            return tbl
+
+        a, b = load_sig(old_sigs), load_sig(new_sigs)
+        for n in sorted(seen):
+            if n in a and a[n] != b.get(n):
+                changed.append({
+                    "name": n,
+                    "kind": constants[n].get("k"),
+                    "module": constants[n].get("m"),
+                    "removed": n not in b,
+                })
+    return {
+        "roots": resolved,
+        "closure_size": len(seen),
+        "changed_or_removed": changed,
+    }
+
+
+def compute_outright(constants: dict[str, dict], lib: str) -> dict:
+    sys.setrecursionlimit(max(sys.getrecursionlimit(), 200000))
+    memo: dict[str, frozenset[str]] = {}
+
+    def opens(n: str) -> frozenset[str]:
+        if n in memo:
+            return memo[n]
+        memo[n] = frozenset()
+        d = constants.get(n)
+        if d is None:
+            res: frozenset[str] = frozenset()
+        elif d.get("s"):
+            res = frozenset([n])
+        else:
+            acc: set[str] = set()
+            for x in d.get("t", []) + d.get("v", []):
+                acc.update(opens(x))
+                if len(acc) > 40:
+                    break
+            res = frozenset(acc)
+        memo[n] = res
+        return res
+
+    lib_thms = [
+        n for n, d in constants.items()
+        if d.get("k") == "theorem" and str(d.get("m", "")).startswith(lib)
+    ]
+    open_thms = [n for n in lib_thms if constants[n].get("s")]
+    proved_thms = [n for n in lib_thms if not constants[n].get("s")]
+    resting: dict[str, list[str]] = {}
+    open_load: collections.Counter[str] = collections.Counter()
+    for n in proved_thms:
+        o = opens(n)
+        if o:
+            resting[n] = sorted(o)
+            for dep in o:
+                open_load[dep] += 1
+
+    return {
+        "theorems_total": len(lib_thms),
+        "proved": len(proved_thms),
+        "proved_outright": len(proved_thms) - len(resting),
+        "proved_resting_on_open": len(resting),
+        "open": len(open_thms),
+        "top_open_carriers": open_load.most_common(10),
+    }
+
+
+def scan_too_easy_proofs(work: Path, constants: dict[str, dict], lib: str) -> list[dict]:
+    """Flag paper-cited theorems whose entire proof body is a 1-line `rfl`/`Homeomorph.refl`."""
+    flagged: list[dict] = []
+    cache: dict[Path, list[str]] = {}
+    for name, d in constants.items():
+        if d.get("k") != "theorem" or d.get("s"):
+            continue
+        doc = d.get("doc", "")
+        if "Paper:" not in doc:
+            continue
+        mod = str(d.get("m", ""))
+        if not mod.startswith(lib):
+            continue
+        rng = d.get("r")
+        if not rng or len(rng) != 4:
+            continue
+        path = work / (mod.replace(".", "/") + ".lean")
+        if not path.is_file():
+            continue
+        lines = cache.setdefault(path, path.read_text(encoding="utf-8", errors="replace").splitlines())
+        start_ln, end_ln = rng[0] - 1, rng[2]
+        snippet = "\n".join(lines[start_ln:end_ln])
+        if ":=" not in snippet:
+            continue
+        proof_part = snippet.rsplit(":=", 1)[1].strip()
+        if len(proof_part.splitlines()) <= 2 and TRIVIAL_PROOF.match(proof_part):
+            flagged.append({"name": name, "module": mod, "line": rng[0], "proof": proof_part})
+    return sorted(flagged, key=lambda x: (x["module"], x["line"]))
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description="Run computed landing checks on a built Lean worktree.")
+    p.add_argument("--work", default=".", help="Built Lean checkout directory.")
+    p.add_argument("--lib", default="", help=f"Library root (default: project.toml or {LIB}).")
+    p.add_argument("--old-sigs", help="Previous signatures file for target closure comparison.")
+    p.add_argument("--new-sigs", help="New signatures file for target closure comparison.")
+    p.add_argument("--out", help="Optional JSON report output path.")
+    p.add_argument("--fail-on-closure-change", action="store_true",
+                   help="Exit 1 if any declaration under the target statements changed.")
+    args = p.parse_args(argv)
+
+    work = Path(args.work).resolve()
+    cfg = load_config(work)
+    lib = args.lib or cfg.get("project", {}).get("lib_name") or LIB
+    targets = cfg.get("project", {}).get("target_declarations") or [f"{lib}.main_target"]
+
+    constants = run_deps(work, lib)
+    rests = compute_rests_on(constants, targets)
+    closure = compute_statement_closure(
+        constants,
+        targets,
+        Path(args.old_sigs) if args.old_sigs else None,
+        Path(args.new_sigs) if args.new_sigs else None,
+    )
+    outright = compute_outright(constants, lib)
+    too_easy = scan_too_easy_proofs(work, constants, lib)
+
+    report = {
+        "lib": lib,
+        "rests_on": rests,
+        "statement_closure": closure,
+        "outright": outright,
+        "too_easy_paper_proofs": too_easy,
+    }
+    if args.out:
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+    print(f"targets ({len(rests['targets'])}): {', '.join(rests['targets']) or '(none)'}")
+    print(f"target cutset: {len(rests['reached_open'])} open ({rests['reached_count']} reached)")
+    for n in rests["reached_open"]:
+        print(f"  OPEN: {n}")
+    print(
+        f"theorems: {outright['proved']} proved "
+        f"({outright['proved_outright']} proved outright, "
+        f"{outright['proved_resting_on_open']} resting on open), "
+        f"{outright['open']} open"
+    )
+    if outright["top_open_carriers"]:
+        print("top open statements carrying proved theorems:")
+        for dep, cnt in outright["top_open_carriers"][:5]:
+            print(f"  {cnt:4d}  {dep}")
+    print(
+        f"statement closure under targets: {closure['closure_size']} decls, "
+        f"{len(closure['changed_or_removed'])} changed/removed"
+    )
+    for ch in closure["changed_or_removed"]:
+        print(f"  CHANGED: {ch['kind']} {ch['name']} ({ch['module']})")
+    if too_easy:
+        print(f"notice: {len(too_easy)} paper-cited theorem(s) have 1-line trivial proofs (check for vacuity):")
+        for item in too_easy[:10]:
+            print(f"  {item['module']}:{item['line']} {item['name']} := {item['proof']}")
+
+    if args.fail_on_closure_change and closure["changed_or_removed"]:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

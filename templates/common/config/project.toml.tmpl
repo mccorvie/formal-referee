@@ -1,0 +1,37 @@
+[project]
+lib_name = "{{LIB}}"
+paper_title = "{{PAPER_TITLE}}"
+mode = "{{MODE}}"
+repo = "{{REPO}}"
+wall = {{WALL_ENABLED}}
+lean_version = "{{LEAN_VERSION}}"
+
+# Target declarations walked by `scripts/checks.py` (`rests_on`, `statement_closure`).
+target_declarations = [
+  "{{LIB}}.main_target",
+]
+
+# Scope decisions (set on Day 0):
+trunk_chapters = []
+optional_chapters = []
+include_assertive_remarks = false
+
+# Source files (fill in as available; TeX preferred over PDF-only):
+[source]
+current_edition = "v1"
+pdf_path = "paper/manuscript.pdf"
+tex_path = ""
+transcription_dir = "transcription"
+corrections_dir = "corrections"
+
+# Lean build & guardrail thresholds:
+[guards]
+abbrev_warn_nodes = 10000
+abbrev_fail_nodes = 1000000
+per_file_compile_timeout_sec = 600
+max_section_lines = 1500
+max_section_decls = 40
+
+# Provenance / disallowed source substrings (checked automatically if non-empty):
+[provenance]
+forbidden_substrings = []

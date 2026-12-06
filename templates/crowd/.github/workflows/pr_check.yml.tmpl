@@ -1,0 +1,125 @@
+name: PR check
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - '{{LIB}}/**'
+      - 'lakefile.toml'
+      - 'lean-toolchain'
+      - 'lake-manifest.json'
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: 'Pull request number to re-check'
+        required: true
+        type: number
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: pr-check-${{ github.event.pull_request.number || inputs.pr }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    if: ${{ github.event_name == 'workflow_dispatch' || !github.event.pull_request.draft }}
+    steps:
+      - name: Install bubblewrap and zstd
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap zstd
+
+      - name: Check out trusted main scripts
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: tools
+          fetch-depth: 0
+
+      - name: Resolve PR metadata
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUM: ${{ github.event.pull_request.number || inputs.pr }}
+        run: |
+          base=$(git -C tools rev-parse HEAD)
+          head=$(gh api "repos/$GH_REPO/pulls/$PR_NUM" --jq '.head.sha')
+          echo "pr=$PR_NUM" >> "$GITHUB_OUTPUT"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "head=$head" >> "$GITHUB_OUTPUT"
+
+      - name: Install elan and pinned Lean toolchain
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          tc=$(tr -d '\r\n' < tools/lean-toolchain)
+          "$HOME/.elan/bin/elan" toolchain install "$tc"
+          "$HOME/.elan/bin/elan" default "$tc"
+
+      - name: Prepare worktree at main and fetch PR head
+        run: |
+          git clone tools work
+          git -C work checkout --detach "${{ steps.meta.outputs.base }}"
+          git -C work fetch origin "pull/${{ steps.meta.outputs.pr }}/head"
+          git -C work rev-parse --verify "${{ steps.meta.outputs.head }}^{commit}"
+
+      - name: Restore Mathlib cache (if Mathlib dependency present)
+        working-directory: work
+        run: |
+          if grep -qi 'mathlib' lakefile.toml 2>/dev/null; then
+            lake exe cache get || true
+          fi
+
+      - name: Restore verified main-state artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REPO_ID: ${{ github.repository_id }}
+        run: |
+          python3 tools/scripts/crowd/base_state.py \
+            --work work \
+            --base "${{ steps.meta.outputs.base }}" \
+            --out base-state
+
+      - name: Run sandboxed verdict checker
+        id: verdict
+        continue-on-error: true
+        run: |
+          sig_flag=()
+          if [ -f "base-state/signatures-${{ steps.meta.outputs.base }}.txt" ]; then
+            sig_flag=(--base-signatures "base-state/signatures-${{ steps.meta.outputs.base }}.txt")
+          fi
+          set +e
+          python3 tools/scripts/crowd/verdict.py \
+            --work work \
+            --base "${{ steps.meta.outputs.base }}" \
+            --head "${{ steps.meta.outputs.head }}" \
+            --pr "${{ steps.meta.outputs.pr }}" \
+            --out verdict-out \
+            "${sig_flag[@]}"
+          rc=$?
+          set -e
+          v=$(python3 -c "import json; print(json.load(open('verdict-out/verdict.json'))['verdict'])" 2>/dev/null || echo error)
+          echo "verdict=$v" >> "$GITHUB_OUTPUT"
+          echo "exit_code=$rc" >> "$GITHUB_OUTPUT"
+          cat verdict-out/summary.md >> "$GITHUB_STEP_SUMMARY" || true
+          exit "$rc"
+
+      - name: Upload mergeable verdict artifact
+        if: always() && steps.verdict.outputs.verdict == 'merge'
+        uses: actions/upload-artifact@v4
+        with:
+          name: verdict-merge
+          path: verdict-out/
+          retention-days: 7
+
+      - name: Upload non-merge verdict artifact
+        if: always() && steps.verdict.outputs.verdict != 'merge'
+        uses: actions/upload-artifact@v4
+        with:
+          name: verdict-report
+          path: verdict-out/
+          retention-days: 7

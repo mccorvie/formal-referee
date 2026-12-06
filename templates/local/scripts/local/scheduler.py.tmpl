@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""Bottom-up import-depth scheduler & cluster task builder for local SQLite mode.
+
+Key invariants learned from large-scale formalizations:
+  1. Schedule bottom-up by import depth (lowest modules first).
+  2. Default proving unit = cluster of 5–15 neighbouring open declarations in one file
+     (chunk size configured per model in `config/models.toml`).
+  3. One active worker per file by default. When a huge file must be sharded (`--shard`),
+     cuts are computed from the file's own declaration list and each shard gets a distinct
+     `helper_prefix` (`fr_s1_`, `fr_s2_`, ...) so parallel sweeps never collide on helper names.
+
+    python3 scripts/local/scheduler.py plan-clusters [--chunk 10] [--file PATH] [--shard]
+    python3 scripts/local/scheduler.py next --role sweeper|prover
+"""
+from __future__ import annotations
+
+import argparse
+import functools
+import json
+import re
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+SCRIPTS = HERE.parent
+sys.path.insert(0, str(SCRIPTS))
+sys.path.insert(0, str(HERE))
+import db  # noqa: E402
+from providers.base import load_role_config  # noqa: E402
+
+IMPORT_RE = re.compile(r"^(?:public\s+)?(?:meta\s+)?import\s+(?:all\s+)?([A-Za-z0-9_.]+)", re.M)
+
+
+def module_depths(root: Path, lib: str) -> dict[str, int]:
+    base = root / lib
+    if not base.is_dir():
+        return {}
+    imports: dict[str, list[str]] = {}
+    for f in sorted(base.rglob("*.lean")):
+        if "External" in f.parts:
+            continue
+        rel = f.relative_to(root).as_posix()
+        text = f.read_text(encoding="utf-8", errors="replace")
+        imports[rel] = [
+            m.replace(".", "/") + ".lean"
+            for m in IMPORT_RE.findall(text)
+            if m.startswith(f"{lib}.")
+        ]
+
+    @functools.lru_cache(maxsize=None)
+    def depth(rel: str, seen: frozenset[str] = frozenset()) -> int:
+        if rel in seen:
+            return 0
+        nxt = seen | {rel}
+        return 1 + max((depth(d, nxt) for d in imports.get(rel, []) if d in imports), default=-1)
+
+    return {rel: depth(rel) for rel in imports}
+
+
+def plan_clusters(
+    root: Path,
+    lib: str,
+    chunk_size: int = 10,
+    only_file: str = "",
+    shard: bool = False,
+    role: str = "sweeper",
+) -> list[int]:
+    """Create pending cluster tasks in SQLite for open declarations not already covered by an active task."""
+    conn = db.connect(root)
+    depths = module_depths(root, lib)
+    created: list[int] = []
+    try:
+        # Declarations already covered by an active (pending/claimed/ready/queued) task
+        covered: set[str] = set()
+        for row in conn.execute(
+            "SELECT target_decls_json FROM tasks WHERE status IN ('pending', 'claimed', 'ready', 'queued')"
+        ):
+            for name in json.loads(row["target_decls_json"]):
+                covered.add(name)
+
+        query = (
+            "SELECT file_path, name, line, on_target_path FROM declarations "
+            "WHERE classification IN ('open', 'refutation-open') AND local_sorry = 1 "
+        )
+        params: list[object] = []
+        if only_file:
+            query += "AND file_path = ? "
+            params.append(only_file)
+        query += "ORDER BY file_path, line, name"
+
+        by_file: dict[str, list[dict]] = {}
+        for r in conn.execute(query, params):
+            if r["name"] in covered:
+                continue
+            by_file.setdefault(r["file_path"], []).append(dict(r))
+
+        ordered_files = sorted(by_file.keys(), key=lambda f: (depths.get(f, 9999), f))
+        for fpath in ordered_files:
+            decls = by_file[fpath]
+            d = depths.get(fpath, 0)
+            chunks = [decls[i : i + chunk_size] for i in range(0, len(decls), chunk_size)]
+            for idx, chunk in enumerate(chunks, 1):
+                if not shard and idx > 1:
+                    # Still queue subsequent chunks; claim_task enforces 1 active worker per file.
+                    pass
+                prefix = f"fr_s{idx}_" if (shard and len(chunks) > 1) else ""
+                on_main_line = any(item["on_target_path"] for item in chunk)
+                prio = 10 if on_main_line else 100
+                names = [item["name"] for item in chunk]
+                tid = db.create_task(
+                    conn,
+                    role=role if len(names) > 1 else "prover",
+                    scope_type="cluster" if len(names) > 1 else "decl",
+                    target_file=fpath,
+                    target_decls=names,
+                    import_depth=d,
+                    priority=prio,
+                    helper_prefix=prefix,
+                )
+                created.append(tid)
+    finally:
+        conn.close()
+    return created
+
+
+def pick_next_task(root: Path, role: str = "", allow_shared_file: bool = False) -> dict | None:
+    conn = db.connect(root)
+    now_ts = int(time.time())
+    try:
+        if db.get_meta(conn, "paused", "0") == "1":
+            return None
+        db.reap_expired_leases(conn)
+        busy_files = {
+            r["target_file"]
+            for r in conn.execute(
+                "SELECT DISTINCT target_file FROM tasks WHERE status = 'claimed' AND lease_expires_at > ? AND target_file != ''",
+                (now_ts,),
+            )
+        }
+        q = "SELECT * FROM tasks WHERE status = 'pending' "
+        params: list[object] = []
+        if role:
+            q += "AND role = ? "
+            params.append(role)
+        q += "ORDER BY import_depth ASC, priority ASC, id ASC"
+        for row in conn.execute(q, params):
+            if not allow_shared_file and row["target_file"] in busy_files:
+                continue
+            return dict(row)
+        return None
+    finally:
+        conn.close()
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description="Schedule bottom-up clusters in local SQLite mode.")
+    p.add_argument("--root", default=".")
+    p.add_argument("--lib", default="{{LIB}}")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    pc = sub.add_parser("plan-clusters")
+    pc.add_argument("--chunk", type=int, default=0, help="Declarations per cluster (default: models.toml).")
+    pc.add_argument("--file", default="", help="Limit to one file path.")
+    pc.add_argument("--shard", action="store_true", help="Assign explicit helper_prefix per shard.")
+    pc.add_argument("--role", default="sweeper")
+
+    nx = sub.add_parser("next")
+    nx.add_argument("--role", default="")
+    nx.add_argument("--allow-shared-file", action="store_true")
+
+    args = p.parse_args(argv)
+    root = Path(args.root).resolve()
+    if args.cmd == "plan-clusters":
+        spec, _ = load_role_config(root, args.role)
+        chunk = args.chunk or spec.chunk_size
+        ids = plan_clusters(root, args.lib, chunk_size=chunk, only_file=args.file, shard=args.shard, role=args.role)
+        print(f"planned {len(ids)} task(s) (chunk={chunk}): {ids}")
+    elif args.cmd == "next":
+        task = pick_next_task(root, role=args.role, allow_shared_file=args.allow_shared_file)
+        if task is None:
+            return 1
+        print(json.dumps(task, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

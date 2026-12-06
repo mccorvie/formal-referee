@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""Scan Lean files for coercions moving inside lattice notations: `(⨆ i, p i : Set E)`.
+
+In Lean, `(⨆ i, p i : Set E)` elaborates as the union of the underlying sets rather than
+the underlying set of the submodule supremum `((⨆ i, p i : Submodule ℂ E) : Set E)`.
+Detects single-line, multi-line, and custom `notation`/`notation3` macros expanding to
+`⨆`, `⨅`, `⊔`, `⊓`.
+
+    python3 scripts/coercion_scan.py [checkout-or-file ...]
+Exit status: 0 if clean, 1 if any suspect coercion is found.
+"""
+from __future__ import annotations
+
+import re
+import sys
+from pathlib import Path
+
+LIB = "{{LIB}}"
+SUB_TYPES = re.compile(
+    r":\s*(Submodule|Subgroup|AddSubgroup|Subspace|Subalgebra|Subring|Subsemiring|Submonoid|Ideal)\b"
+)
+NOTATION_RE = re.compile(
+    r'notation(?:3)?\s*(?:\([^)]*\)\s*)?"([^"]+)"[^\n]*=>\s*\n?\s*[^\n]*[⨆⨅⊔⊓]'
+)
+
+
+def matching(s: str, i: int) -> int:
+    d = 0
+    for j in range(i, len(s)):
+        if s[j] in "([{⟨":
+            d += 1
+        elif s[j] in ")]}⟩":
+            d -= 1
+            if d == 0:
+                return j
+    return -1
+
+
+def strip_parens(e: str) -> str:
+    e = e.strip()
+    while e.startswith("(") and matching(e, 0) == len(e) - 1:
+        e = e[1:-1].strip()
+    return e
+
+
+def top_level(e: str, chars: str) -> bool:
+    d = 0
+    for ch in e:
+        if ch in "([{⟨":
+            d += 1
+        elif ch in ")]}⟩":
+            d -= 1
+        elif d == 0 and ch in chars:
+            return True
+    return False
+
+
+def scan_text(path_label: str, s: str) -> list[tuple[str, int, str]]:
+    hits: list[tuple[str, int, str]] = []
+    lattice_notations = [m.group(1).strip() for m in NOTATION_RE.finditer(s)]
+    for m in re.finditer(r":\s*Set\b", s):
+        d = 0
+        i = m.start() - 1
+        while i >= 0:
+            if s[i] in ")]}⟩":
+                d += 1
+            elif s[i] in "([{⟨":
+                if d == 0:
+                    break
+                d -= 1
+            i -= 1
+        if i < 0 or s[i] != "(":
+            continue
+        inner = strip_parens(s[i + 1 : m.start()])
+        if "\n\n" in inner or len(inner) > 600:
+            continue
+        if top_level(inner, ":") and SUB_TYPES.search(inner):
+            continue
+        bad = (
+            inner.startswith(("⨆", "⨅"))
+            or top_level(inner, "⊔⊓")
+            or any(inner.startswith(n) for n in lattice_notations if n)
+        )
+        if bad:
+            ln = s.count("\n", 0, i) + 1
+            hits.append((path_label, ln, re.sub(r"\s+", " ", inner)[:110]))
+    return hits
+
+
+def collect_files(args: list[str]) -> list[Path]:
+    targets = [Path(a) for a in args] if args else [Path(LIB)]
+    files: list[Path] = []
+    for t in targets:
+        if t.is_file():
+            files.append(t)
+        elif t.is_dir():
+            sub = t / LIB if (t / LIB).is_dir() else t
+            for f in sorted(sub.rglob("*.lean")):
+                if "External" in f.parts:
+                    continue
+                files.append(f)
+    return files
+
+
+def main(argv: list[str]) -> int:
+    hits: list[tuple[str, int, str]] = []
+    for f in collect_files(argv):
+        hits.extend(scan_text(str(f), f.read_text(encoding="utf-8", errors="replace")))
+    for path_label, ln, snippet in hits:
+        print(f"{path_label}:{ln}: suspect lattice coercion to Set: ({snippet} : Set ...)")
+    if hits:
+        print(f"coercion_scan: {len(hits)} suspect place(s) found", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

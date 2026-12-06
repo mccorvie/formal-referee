@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Prevent local issue/PR `#123` numbers from leaking into commit messages when wall mode is enabled.
+set -euo pipefail
+msg_file=${1:?}
+root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+if grep -qE '^wall[[:space:]]*=[[:space:]]*true' "$root/config/project.toml" 2>/dev/null; then
+  if grep -vE '^[[:space:]]*#' "$msg_file" | grep -qE '(^|[[:space:](])#[0-9]+'; then
+    echo "commit-msg hook: wall=true forbids #N references in commit messages (they break if merged into another repo)." >&2
+    exit 1
+  fi
+fi

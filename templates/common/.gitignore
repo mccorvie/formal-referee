@@ -1,0 +1,14 @@
+# Lean / Lake build outputs & packages
+/.lake/
+
+# Formal-referee runtime state, logs, telemetry, and local private manuscript copies
+/.agent/
+/.formalizer/
+/telemetry/
+/paper-local/
+
+# Python caches
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store

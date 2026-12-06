@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Compute the exact critical path of a Lean library build from a build log + import DAG.
+
+Full build wall-clock equals the slowest chain of dependent modules, not the sum of all files.
+Measuring the critical path tells you which 2–3 files or import lines actually shorten builds.
+
+    python3 scripts/build_profile.py --root . --log .agent/logs/build.log [--lib {{LIB}}]
+"""
+from __future__ import annotations
+
+import argparse
+import re
+import sys
+from pathlib import Path
+
+LIB = "{{LIB}}"
+IMPORT_RE = re.compile(r"^(?:public\s+)?(?:meta\s+)?import\s+(?:all\s+)?([A-Za-z0-9_.]+)", re.M)
+# Matches Lake timing lines like: `✔ [12/50] Built MyLib.Sec1 (3.4s)` or `(1200ms)` or `(1m 12s)`
+LAKE_TIME_RE = re.compile(
+    r"Built\s+([A-Za-z0-9_.]+)\s+\((?:(\d+)m\s*)?(\d+(?:\.\d+)?)(ms|s)\)"
+)
+
+
+def parse_build_times(log_text: str) -> dict[str, float]:
+    times: dict[str, float] = {}
+    for m in LAKE_TIME_RE.finditer(log_text):
+        mod = m.group(1)
+        mins = float(m.group(2) or 0.0)
+        val = float(m.group(3))
+        unit = m.group(4)
+        secs = mins * 60.0 + (val / 1000.0 if unit == "ms" else val)
+        times[mod] = max(times.get(mod, 0.0), secs)
+    return times
+
+
+def build_import_graph(root: Path, lib: str) -> dict[str, list[str]]:
+    base = root / lib
+    if not base.is_dir():
+        return {}
+    mods: dict[str, Path] = {}
+    for f in sorted(base.rglob("*.lean")):
+        if "External" in f.parts:
+            continue
+        mod = ".".join(f.relative_to(root).with_suffix("").parts)
+        mods[mod] = f
+    graph: dict[str, list[str]] = {}
+    for mod, f in mods.items():
+        text = f.read_text(encoding="utf-8", errors="replace")
+        deps = [d for d in IMPORT_RE.findall(text) if d in mods and d != mod]
+        graph[mod] = sorted(set(deps))
+    return graph
+
+
+def critical_path(graph: dict[str, list[str]], times: dict[str, float]) -> tuple[float, list[tuple[str, float]]]:
+    memo: dict[str, tuple[float, list[str]]] = {}
+    visiting: set[str] = set()
+
+    def solve(m: str) -> tuple[float, list[str]]:
+        if m in memo:
+            return memo[m]
+        if m in visiting:
+            return (0.0, [])
+        visiting.add(m)
+        best_cost = 0.0
+        best_chain: list[str] = []
+        for dep in graph.get(m, []):
+            cost, chain = solve(dep)
+            if cost > best_cost or (cost == best_cost and len(chain) > len(best_chain)):
+                best_cost, best_chain = cost, chain
+        visiting.remove(m)
+        own = times.get(m, 0.0)
+        res = (best_cost + own, best_chain + [m])
+        memo[m] = res
+        return res
+
+    overall_cost = -1.0
+    overall_chain: list[str] = []
+    for mod in graph:
+        cost, chain = solve(mod)
+        if cost > overall_cost or (cost == overall_cost and len(chain) > len(overall_chain)):
+            overall_cost, overall_chain = cost, chain
+    return max(overall_cost, 0.0), [(m, times.get(m, 0.0)) for m in overall_chain]
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description="Compute build critical path from a Lake build log.")
+    p.add_argument("--root", default=".", help="Repository root.")
+    p.add_argument("--log", required=True, help="Lake build log containing module timings.")
+    p.add_argument("--lib", default=LIB, help=f"Library root (default: {LIB}).")
+    args = p.parse_args(argv)
+
+    root = Path(args.root).resolve()
+    graph = build_import_graph(root, args.lib)
+    times = parse_build_times(Path(args.log).read_text(encoding="utf-8", errors="replace"))
+    total, chain = critical_path(graph, times)
+    sum_all = sum(times.get(m, 0.0) for m in graph)
+    print(f"Modules: {len(graph)} | Sum of build times: {sum_all:.1f}s | Critical path: {total:.1f}s ({len(chain)} modules)")
+    print("\nCritical path (bottom -> top):")
+    for m, t in chain:
+        print(f"  {t:7.1f}s  {m}")
+    slowest = sorted(((times.get(m, 0.0), m) for m in graph), reverse=True)[:10]
+    print("\nTop 10 slowest modules:")
+    for t, m in slowest:
+        on_cp = "*" if any(cm == m for cm, _ in chain) else " "
+        print(f" {on_cp} {t:7.1f}s  {m}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

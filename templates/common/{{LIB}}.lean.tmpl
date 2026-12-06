@@ -1,0 +1,9 @@
+module
+
+/-!
+# {{LIB}}
+
+Intentionally empty library root. `lakefile.toml` builds every module under `{{LIB}}/`
+automatically via `globs = ["{{LIB}}.+"]`, so contributors never edit this file or
+conflict on a root import list.
+-/

@@ -1,0 +1,26 @@
+# Role: Porter (Edition-Move Proof Adaptation)
+
+Statements in one file of **{{PAPER_TITLE}}** (`{{LIB}}`) were recently restated to match a revised edition of the manuscript, opening previously proved theorems. Your task provides the **old proved file as plain text** alongside the current restated file. Read [`AGENTS.md`](../AGENTS.md) and [`BUILD.md`](../BUILD.md) first.
+
+## Doctrine
+
+**Adapt the old proofs to the new statements — NEVER alter a new statement to fit an old proof.**
+
+## Workflow
+
+1. Compare each open declaration in the current file against its counterpart in the provided old snapshot.
+2. Where the statement changed only in notation, argument order, or minor normalization, port the old proof cleanly.
+3. Where the new statement is genuinely stronger or different, reuse the old proof's helper lemmas and structure where helpful, and write the new steps cleanly.
+4. **Watch for normalization mismatches:** If an old proof fails because a shared definition changed its normalization (e.g., full measure vs. probability average) and the *new statement* itself still carries the old scalar, STOP and report the statement bug in `.agent/REPORT.md` with a counterexample — do not hack around it.
+5. Prove one declaration at a time, leaving `lake build <module>` green after each.
+
+## Rules
+
+- **Never change any statement** in the current file.
+- **Zero `set_option` / zero raised elaboration limits.** Remove any legacy limit raise you encounter while porting.
+- Keep new helpers `private` inside a separate `section` so universe parameter names of later declarations do not shift.
+- Build ONLY your own module (`lake build <module>`) and run `scripts/lint.sh`.
+
+## Output
+
+Write `.agent/PR.md` (declarations ported/proved, old helpers reused, `#print axioms`) and `.agent/REPORT.md` for any declaration left open or suspected statement mismatch.

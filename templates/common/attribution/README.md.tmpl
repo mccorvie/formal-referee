@@ -1,0 +1,21 @@
+# Attribution as Data (`attribution/entries/*.json`)
+
+Whenever you port or adapt a proof, statement, or definition from Mathlib-external Lean projects
+or another proof assistant, add one JSON file under `attribution/entries/<slug>.json`:
+
+```json
+{
+  "id": "example-lemma",
+  "source_project": "owner/repo",
+  "commit": "0123456789abcdef",
+  "license": "Apache-2.0",
+  "license_notice": "{{LIB}}/External/licenses/example.txt",
+  "source_path": "Path/To/File.lean",
+  "target_path": "{{LIB}}/Ch01/Sec1.lean",
+  "declarations": ["{{LIB}}.my_lemma"],
+  "notes": "Adapted proof of lemma X."
+}
+```
+
+Do not copy or port from any project with no license. Run `python3 scripts/attribution_render.py --apply`
+to regenerate `ATTRIBUTION.md`.

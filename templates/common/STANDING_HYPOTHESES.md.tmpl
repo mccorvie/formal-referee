@@ -1,0 +1,15 @@
+# Standing Hypotheses & Choices Registry (`{{LIB}}`)
+
+Before digesting any chapter of **{{PAPER_TITLE}}**, run a Phase 0 pass (assisted by
+`python3 scripts/source/item_index.py`) to list every standing assumption and fixed choice:
+*"throughout this section"*, *"from now on"*, *"we fix"*, *"unless stated otherwise"*,
+`Situation`, `Notation`, and `Terminology` items.
+
+**Encoding rule:** Never place proposition-typed standing hypotheses in Lean `variable` lines
+(Lean silently drops them from theorems whose statements don't mention them). Encode each
+standing hypothesis either as an explicit theorem argument or as a field of a named `Situation`
+structure taken explicitly by every theorem in scope.
+
+| Chapter / Scope | Pages | Manuscript Quote (Exact) | Lean Encoding (`Situation` / Explicit Arg / Fixed Def) | Scope Ends |
+|---|---|---|---|---|
+| *(example)* §1.2 | pp. 12–28 | *"Throughout §1.2, we fix $\gamma > 1$..."* | `structure Sec12Setup` (`hγ : 1 < γ`) | End of §1.2 (p. 28) |

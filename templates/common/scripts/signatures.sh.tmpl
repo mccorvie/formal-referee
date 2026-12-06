@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Print the signature of every declaration in {{LIB}} (see scripts/lean/Signatures.lean).
+#
+#   scripts/signatures.sh > new.txt
+#   scripts/signatures.sh --all > new.txt               # private definitions/instances too
+#   scripts/signatures.sh --compare old.txt new.txt     # lists changed/removed declarations
+#   scripts/signatures.sh --sorry-in-defs [file]        # lists defs/statements containing sorry
+set -euo pipefail
+cd "$(dirname "$0")/.."
+LIB="{{LIB}}"
+
+if [ "${1:-}" = --compare ]; then
+  old=${2:?old signatures}; new=${3:?new signatures}
+  changed=$(awk 'FILENAME == ARGV[1] { sig[$2]=$0; next } ($2 in sig) && sig[$2] != $0 { print $2 }' "$old" "$new")
+  removed=$(awk 'FILENAME == ARGV[1] { seen[$2]=1; next } !($2 in seen) { print $2 }' "$new" "$old")
+  [ -z "$changed" ] || { echo "statement or definition changed:"; echo "$changed" | sed 's/^/  /'; }
+  [ -z "$removed" ] || { echo "removed:"; echo "$removed" | sed 's/^/  /'; }
+  [ -z "$changed$removed" ]
+  exit
+fi
+
+if [ "${1:-}" = --sorry-in-defs ]; then
+  if [ -n "${2:-}" ]; then bad=$(awk '$NF == "SORRY" { print $2 }' "$2")
+  else bad=$("$0" | awk '$NF == "SORRY" { print $2 }'); fi
+  [ -z "$bad" ] || { echo "definitions containing sorry, or declarations with one in their statement:"; echo "$bad" | sed 's/^/  /'; }
+  [ -z "$bad" ]
+  exit
+fi
+
+all=
+if [ "${1:-}" = --all ]; then all=--all; shift; fi
+if [ $# -gt 0 ]; then
+  modules="$*"
+else
+  lake build "$LIB" >/dev/null
+  modules=$(find "$LIB" -name '*.lean' ! -path "$LIB/External/*" | sort | sed 's#/#.#g; s#\.lean$##')
+fi
+[ -n "$modules" ] || exit 0
+# shellcheck disable=SC2086
+lake env lean --run scripts/lean/Signatures.lean $all $modules

@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""Mechanically renumber `Paper: <Item>, p. <page>.` citations from a TSV concordance.
+
+Concordance format (tab-separated, header optional):
+    old_item	new_item	new_page
+
+    python3 scripts/source/renumber.py concordance.tsv --root . --lib {{LIB}} [--apply]
+"""
+from __future__ import annotations
+
+import argparse
+import re
+import sys
+from pathlib import Path
+
+LIB = "{{LIB}}"
+CITE_RE = re.compile(r"(Paper:\s*[A-Za-z]+\s+)([A-Za-z0-9]+(?:\.[A-Za-z0-9]+)*)(,\s*pp?\.\s*)(\d+(?:[–-]\d+)?)")
+
+
+def load_concordance(path: Path) -> dict[str, tuple[str, str]]:
+    mapping: dict[str, tuple[str, str]] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or line.startswith("old_item\t"):
+            continue
+        parts = line.split("\t")
+        if len(parts) >= 3:
+            mapping[parts[0].strip()] = (parts[1].strip(), parts[2].strip())
+    return mapping
+
+
+def renumber_text(text: str, mapping: dict[str, tuple[str, str]]) -> tuple[str, int, list[str]]:
+    changed = 0
+    unresolved: list[str] = []
+
+    def repl(m: re.Match[str]) -> str:
+        nonlocal changed
+        old_item = m.group(2)
+        if old_item not in mapping:
+            unresolved.append(old_item)
+            return m.group(0)
+        new_item, new_page = mapping[old_item]
+        if new_item == old_item and new_page == m.group(4):
+            return m.group(0)
+        changed += 1
+        return f"{m.group(1)}{new_item}{m.group(3)}{new_page}"
+
+    return CITE_RE.sub(repl, text), changed, unresolved
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description="Mechanically renumber Paper: citations in Lean files.")
+    p.add_argument("concordance", help="TSV mapping old_item -> new_item, new_page.")
+    p.add_argument("--root", default=".", help="Repository root.")
+    p.add_argument("--lib", default=LIB, help=f"Library root (default: {LIB}).")
+    p.add_argument("--apply", action="store_true", help="Write updated files in place.")
+    args = p.parse_args(argv)
+
+    mapping = load_concordance(Path(args.concordance))
+    root = Path(args.root).resolve()
+    total_changes = 0
+    all_unresolved: set[str] = set()
+    for f in sorted((root / args.lib).rglob("*.lean")):
+        if "External" in f.parts:
+            continue
+        orig = f.read_text(encoding="utf-8")
+        new, n, unres = renumber_text(orig, mapping)
+        all_unresolved.update(unres)
+        if n > 0:
+            total_changes += n
+            if args.apply:
+                f.write_text(new, encoding="utf-8")
+            print(f"{f.relative_to(root)}: {n} citation(s) updated")
+    print(f"Total: {total_changes} updated, {len(all_unresolved)} distinct item(s) not in concordance.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

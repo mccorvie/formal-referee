@@ -1,0 +1,53 @@
+name: Nightly full build
+
+on:
+  schedule:
+    - cron: '41 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: full-build
+  cancel-in-progress: false
+
+jobs:
+  full-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Install elan and pinned Lean toolchain
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          tc=$(tr -d '\r\n' < lean-toolchain)
+          "$HOME/.elan/bin/elan" toolchain install "$tc"
+          "$HOME/.elan/bin/elan" default "$tc"
+
+      - name: Restore Mathlib cache (if Mathlib dependency present)
+        run: |
+          if grep -qi 'mathlib' lakefile.toml 2>/dev/null; then
+            lake exe cache get || true
+          fi
+
+      - name: Clean from-scratch build and full audit
+        run: |
+          rm -rf .lake/build
+          lake build {{LIB}} Challenge Main
+          scripts/lint.sh .
+          python3 scripts/coercion_scan.py .
+          lake env lean --run scripts/lean/ModuleSystem.lean --lib {{LIB}}
+          lake env lean --run scripts/lean/Axioms.lean --lib {{LIB}} --allow-sorry
+          scripts/abbrev_sizes.sh --min 100000
+          python3 scripts/checks.py --work .
+
+      - name: Run comparator check (if enabled)
+        run: |
+          if [ -f comparator.json ] && grep -qi 'comparator' lakefile.toml 2>/dev/null; then
+            lake exe comparator comparator.json
+          fi

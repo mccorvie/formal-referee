@@ -1,0 +1,81 @@
+name: Main state
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: main-state
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install zstd
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq zstd
+
+      - name: Check out main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Install elan and pinned Lean toolchain
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          tc=$(tr -d '\r\n' < lean-toolchain)
+          "$HOME/.elan/bin/elan" toolchain install "$tc"
+          "$HOME/.elan/bin/elan" default "$tc"
+
+      - name: Restore Mathlib cache (if Mathlib dependency present)
+        run: |
+          if grep -qi 'mathlib' lakefile.toml 2>/dev/null; then
+            lake exe cache get || true
+          fi
+
+      - name: Restore previous main-state for incremental push builds
+        if: github.event_name != 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REPO_ID: ${{ github.repository_id }}
+        run: |
+          python3 scripts/crowd/base_state.py \
+            --work . \
+            --base "${{ github.sha }}" \
+            --out prev-state || true
+          python3 scripts/crowd/prune_build.py
+
+      - name: Build main and verify invariants
+        run: |
+          lake build {{LIB}} Challenge Main
+          scripts/lint.sh .
+          python3 scripts/coercion_scan.py .
+          lake env lean --run scripts/lean/ModuleSystem.lean --lib {{LIB}}
+          lake env lean --run scripts/lean/Axioms.lean --lib {{LIB}} --allow-sorry
+          if [ -f scripts/crowd/command_keywords.txt ]; then
+            scripts/crowd/keywords.sh --check
+          fi
+
+      - name: Package main-state artifact
+        run: |
+          mkdir -p main-state
+          printf '{"sha":"%s"}\n' "${{ github.sha }}" > main-state/meta.json
+          scripts/signatures.sh --all > main-state/signatures.txt
+          tar -C .lake -I 'zstd -3' -cf main-state/build.tar.zst build
+
+      - name: Upload main-state artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: main-state
+          path: main-state/
+          retention-days: 7

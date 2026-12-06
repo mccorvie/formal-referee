@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""Keep GitHub `proof` issues in sync with `sorry` declarations in `{{LIB}}/`.
+
+Uses REST pagination (never truncated at 1,000), cross-checks build warnings against the
+file text before changing anything, paces creations to stay under GitHub's 500/hr content
+limit, and separates `Gap:` and `Standard result:` (`Known in literature:`) declarations
+out of the provers' queue.
+
+    python3 scripts/crowd/issues.py [--apply] [--force] [--pace 2.5]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import time
+
+LIB = "{{LIB}}"
+ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
+WARN = re.compile(rf"warning: ({re.escape(LIB)}/\S+?\.lean):(\d+):(\d+): declaration uses `sorry`")
+MARK = re.compile(r"<!-- sorry: (\S+) -->")
+DECL = re.compile(
+    r"\s*(@\[[^\]]*\]\s*)*((private|protected|public|noncomputable|nonrec|unsafe|partial|meta)\s+)*"
+    r"(theorem|lemma|def|instance|abbrev|example|structure|class|inductive|opaque)\b"
+)
+UNPROVED = re.compile(r"(?<![\w.'])(sorry|admit)(?![\w'])")
+
+
+def run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+
+
+def list_issues(repo: str, state: str, label: str) -> list[dict]:
+    out = run([
+        "gh", "api", "--paginate",
+        f"repos/{repo}/issues?state={state}&labels={label}&per_page=100",
+        "--jq", '.[] | select(.pull_request | not) | {number, state, title, body, labels: [.labels[].name]} | tojson',
+    ])
+    if out.returncode != 0:
+        sys.exit(out.stderr)
+    return [json.loads(line) for line in out.stdout.splitlines() if line.strip()]
+
+
+def text_has_sorry(lines: list[str], i: int) -> bool:
+    end = i + 1
+    while end < len(lines) and not DECL.match(lines[end]) and not lines[end].lstrip().startswith("/-"):
+        end += 1
+    return bool(UNPROVED.search("\n".join(re.sub(r"--.*", "", l) for l in lines[i:end])))
+
+
+def collect_sorries() -> dict[str, dict]:
+    out = run(["lake", "build", LIB])
+    if out.returncode != 0:
+        sys.exit("lake build failed; fix main first\n" + (out.stdout + out.stderr)[-2000:])
+    found: dict[str, dict] = {}
+    for path, line_s, col_s in WARN.findall(out.stdout + out.stderr):
+        lines = (ROOT / path).read_text(encoding="utf-8").splitlines()
+        i = int(line_s) - 1
+        if i >= len(lines) or not DECL.match(lines[i]):
+            sys.exit(f"{path}:{line_s}: build warning does not match a declaration line (did checkout move?)")
+        m_name = re.match(r"[^\s:({\[]+", lines[i][int(col_s) :])
+        name = m_name.group(0) if m_name else f"line{line_s}"
+        top = i
+        while top > 0 and lines[top - 1].lstrip().startswith("@["):
+            top -= 1
+        if top > 0 and lines[top - 1].rstrip().endswith("-/"):
+            top -= 1
+            while top > 0 and "/--" not in lines[top]:
+                top -= 1
+        end = i
+        while end < len(lines) - 1 and "sorry" not in lines[end] and end - i < 80:
+            end += 1
+        block = "\n".join(lines[top : end + 1])
+        found[f"{path}::{name}"] = {"path": path, "line": int(line_s), "name": name, "block": block}
+    return found
+
+
+def classify_labels(block: str) -> list[str]:
+    labels = ["proof"]
+    if re.search(r"^\s*Gap:", block, re.M):
+        labels.append("gap")
+    if re.search(r"^\s*(Standard result|Known in literature):", block, re.M):
+        labels.append("standard-result")
+    return labels
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description="Sync GitHub proof issues with compiled sorries.")
+    p.add_argument("--repo", default=os.environ.get("GH_REPO", "{{REPO}}"))
+    p.add_argument("--apply", action="store_true")
+    p.add_argument("--force", action="store_true")
+    p.add_argument("--pace", type=float, default=2.5, help="Seconds between GitHub content creations (500/hr guard).")
+    args = p.parse_args(argv)
+
+    current = collect_sorries()
+    open_issues = list_issues(args.repo, "open", "proof")
+    by_key = {}
+    for iss in open_issues:
+        m = MARK.search(iss.get("body") or "")
+        if m:
+            by_key[m.group(1)] = iss
+
+    to_open = sorted(set(current) - set(by_key))
+    to_close = sorted(set(by_key) - set(current))
+
+    # Second opinion: verify file text agrees with compiled warnings before touching GitHub
+    disagreements = []
+    for k in to_open:
+        lines = (ROOT / current[k]["path"]).read_text(encoding="utf-8").splitlines()
+        if not text_has_sorry(lines, current[k]["line"] - 1):
+            disagreements.append(f"would open {k}, but file text has no sorry")
+    if disagreements and not args.force:
+        for d in disagreements:
+            print("DISAGREE:", d, file=sys.stderr)
+        return 1
+    if len(by_key) >= 10 and len(to_close) > len(by_key) // 2 and not args.force:
+        print(f"SAFETY STOP: would close {len(to_close)} of {len(by_key)} open issues (pass --force after inspecting)", file=sys.stderr)
+        return 1
+
+    print(f"current sorries: {len(current)} | to open: {len(to_open)} | to close: {len(to_close)}")
+    if not args.apply:
+        for k in to_open[:20]:
+            print("  OPEN ", k)
+        for k in to_close[:20]:
+            print("  CLOSE", k, f"(#{by_key[k]['number']})")
+        return 0
+
+    for k in to_open:
+        s = current[k]
+        labels = classify_labels(s["block"])
+        body = (
+            f"`{s['path']}`, line {s['line']}\n\n```lean\n{s['block']}\n```\n\n"
+            f"Prove this statement without modifying its signature (`prompts/prover.md`).\n\n"
+            f"<!-- sorry: {k} -->\n"
+        )
+        cmd = ["gh", "issue", "create", "--repo", args.repo, "--title", f"Prove `{s['name']}` ({s['path']})", "--body", body]
+        for lb in labels:
+            cmd.extend(["--label", lb])
+        r = run(cmd)
+        if r.returncode != 0 or not r.stdout.strip():
+            print(f"STOP: gh issue create failed or returned empty (possible 500/hr rate block) on {k}: {r.stderr}", file=sys.stderr)
+            return 1
+        time.sleep(args.pace)
+
+    for k in to_close:
+        num = str(by_key[k]["number"])
+        run(["gh", "issue", "close", num, "--repo", args.repo, "--reason", "completed"])
+        time.sleep(0.5)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

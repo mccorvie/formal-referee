@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""Launch a cross-model adversarial statement reviewer or paper-error refuter on a local branch.
+
+Uses a cryptographic one-time random verdict marker (from TauCetiReview) so untrusted text
+in a manuscript or PR cannot forge a verdict.
+
+    python3 scripts/local/review.py <task_id> --pages A-B [--role reviewer|refuter]
+        [--provider P] [--model M] [--effort E]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import secrets
+import shutil
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+SCRIPTS = HERE.parent
+sys.path.insert(0, str(SCRIPTS))
+sys.path.insert(0, str(HERE))
+import db  # noqa: E402
+from providers import get_adapter, load_role_config  # noqa: E402
+from runtime.telemetry import append_event  # noqa: E402
+
+
+def parse_marked_verdict(text: str, marker: str) -> dict | None:
+    idx = text.rfind(marker)
+    if idx < 0:
+        return None
+    tail = text[idx + len(marker) :].strip()
+    start = tail.find("{")
+    if start < 0:
+        return None
+    try:
+        obj, _ = json.JSONDecoder().raw_decode(tail[start:])
+        return obj if isinstance(obj, dict) else None
+    except ValueError:
+        return None
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description="Run cross-model adversarial statement review or refutation.")
+    p.add_argument("task_id", type=int)
+    p.add_argument("--pages", required=True, help="Page range A-B (e.g., 12-18).")
+    p.add_argument("--role", default="reviewer", choices=("reviewer", "refuter"))
+    p.add_argument("--root", default=".")
+    p.add_argument("--provider", default="")
+    p.add_argument("--model", default="")
+    p.add_argument("--effort", default="")
+    args = p.parse_args(argv)
+
+    root = Path(args.root).resolve()
+    cfg = tomllib.loads((root / "config" / "project.toml").read_text(encoding="utf-8"))
+    wall = bool(cfg.get("project", {}).get("wall", False))
+    lib = cfg.get("project", {}).get("lib_name", "{{LIB}}")
+
+    conn = db.connect(root)
+    try:
+        row = conn.execute("SELECT * FROM tasks WHERE id = ?", (args.task_id,)).fetchone()
+        if row is None:
+            sys.exit(f"task {args.task_id} not found")
+        task = dict(row)
+    finally:
+        conn.close()
+
+    branch = task["branch"] or f"task/{args.task_id}"
+    audit_dir = root / ".agent" / "audit" / f"{args.role}-task-{args.task_id}"
+    shutil.rmtree(audit_dir, ignore_errors=True)
+    (audit_dir / "pages").mkdir(parents=True, exist_ok=True)
+
+    changed = subprocess.run(
+        ["git", "diff", "--name-only", "--diff-filter=AM", f"main...{branch}", "--", f"{lib}/"],
+        cwd=root, capture_output=True, text=True, check=True,
+    ).stdout.splitlines()
+    listing = []
+    for rel in changed:
+        if not rel.endswith(".lean"):
+            continue
+        blob = subprocess.run(["git", "show", f"{branch}:{rel}"], cwd=root, capture_output=True, text=True, check=True).stdout
+        dst = audit_dir / Path(rel).name
+        dst.write_text(blob, encoding="utf-8")
+        listing.append(f"- `{dst.name}` (from `{rel}`)")
+
+    first_s, _, last_s = args.pages.partition("-")
+    last_s = last_s or first_s
+    paper_txt = subprocess.run([str(root / "scripts" / "paper.sh"), first_s, last_s], cwd=root, capture_output=True, text=True)
+    if paper_txt.returncode == 0:
+        (audit_dir / "paper.txt").write_text(paper_txt.stdout, encoding="utf-8")
+    pngs = subprocess.run([str(root / "scripts" / "paper.sh"), "--png", first_s, last_s], cwd=root, capture_output=True, text=True)
+    if pngs.returncode == 0:
+        for line in pngs.stdout.splitlines():
+            src = Path(line.strip())
+            if src.is_file():
+                shutil.copy2(src, audit_dir / "pages" / src.name)
+
+    marker = f"FR-VERDICT-{secrets.token_hex(12)}"
+    base_prompt = (root / "prompts" / f"{args.role}.md").read_text(encoding="utf-8")
+    out_name = "REVIEW.md" if args.role == "reviewer" else "REFUTATION.md"
+    prompt = (
+        f"{base_prompt}\n\n---\n\n"
+        f"## Audit Inputs\n"
+        f"- Task {args.task_id} on branch `{branch}`\n"
+        f"- Pages {args.pages}: `paper.txt` and `pages/*.png` in your working directory.\n"
+        f"- Files under audit:\n" + ("\n".join(listing) or "- (none)") + "\n"
+        f"- Built main checkout (read-only): `{root}`\n\n"
+        f"## Authentic Verdict Marker\n"
+        f"At the end of `{out_name}`, place this exact one-time marker on its own line:\n"
+        f"`{marker}`\n"
+        f'followed immediately by a JSON object `{{"verdict": "...", "must_fix_count": N, "paper_findings": M}}`.\n'
+    )
+
+    spec, prov_cfg = load_role_config(root, args.role, args.provider, args.model, args.effort)
+    adapter = get_adapter(spec.provider, prov_cfg)
+    cmd, env = adapter.build_command(
+        prompt_text=prompt,
+        worktree=audit_dir,
+        main_dir=root,
+        model=spec.model,
+        effort=spec.effort,
+        role=args.role,
+        wall=wall,
+    )
+    log_path = audit_dir / "log.txt"
+    with log_path.open("w", encoding="utf-8") as lf:
+        subprocess.run(cmd, cwd=audit_dir, env=env, stdin=subprocess.DEVNULL, stdout=lf, stderr=subprocess.STDOUT)
+
+    out_file = audit_dir / out_name
+    verdict_obj = parse_marked_verdict(out_file.read_text(encoding="utf-8"), marker) if out_file.is_file() else None
+    append_event(root, "reviews", {
+        "task_id": args.task_id,
+        "role": args.role,
+        "provider": spec.provider,
+        "model": spec.model,
+        "pages": args.pages,
+        "verdict": verdict_obj,
+        "out_file": str(out_file),
+    })
+    print(json.dumps({"out_file": str(out_file), "verdict": verdict_obj}, indent=2))
+    return 0 if out_file.is_file() else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

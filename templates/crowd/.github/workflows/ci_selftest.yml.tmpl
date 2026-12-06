@@ -1,0 +1,50 @@
+name: CI self-test
+
+on:
+  push:
+    paths:
+      - 'scripts/**'
+      - '.github/workflows/**'
+  pull_request:
+    paths:
+      - 'scripts/**'
+      - '.github/workflows/**'
+
+permissions:
+  contents: read
+
+jobs:
+  selftest:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Syntax check all Python and shell scripts
+        run: |
+          python3 -m py_compile $(find scripts -name '*.py' | sort)
+          for sh in $(find scripts -name '*.sh' | sort); do
+            bash -n "$sh"
+          done
+
+      - name: Smoke test plain_proof and static linters
+        run: |
+          python3 - <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, str(Path("scripts/crowd").resolve()))
+          import plain_proof, gap_tripwire, auto_merge
+
+          old = b"module\npublic theorem foo : True := by\n  sorry\n"
+          new = b"module\npublic theorem foo : True := by\n  trivial\n"
+          assert plain_proof.classify_change([("{{LIB}}/Demo.lean", old, new)]) == []
+
+          bad = b"module\nset_option maxHeartbeats 400000\npublic theorem foo : True := by\n  trivial\n"
+          assert plain_proof.classify_change([("{{LIB}}/Demo.lean", old, bad)]) != []
+
+          gap_old = "/-- Paper: Thm 1.\nGap: missing hypothesis.\n-/\npublic theorem g : True := by\n  sorry\n"
+          gap_new = "/-- Paper: Thm 1.\nGap: missing hypothesis.\n-/\npublic theorem g : True := by\n  trivial\n"
+          assert gap_tripwire.closed_gaps_between_blobs(gap_old, gap_new) == ["g"]
+          assert auto_merge.main_invalidates_pr([("{{LIB}}/Defs.lean", "+def x := 1")], {"{{LIB}}/A.lean"}) is not None
+          print("ci_selftest: ok")
+          PY

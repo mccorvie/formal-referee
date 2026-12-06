@@ -1,0 +1,56 @@
+# Keeping the Build Fast (`{{LIB}}`)
+
+Every rule in [`AGENTS.md`](AGENTS.md) ("Rules for Lean Code") exists to keep incremental checks
+under a minute and full batch builds bounded. This document explains the mechanics.
+
+## 1. The Critical Path Mental Model
+
+- **Full build time equals the slowest chain of dependent modules**, not the sum of all files.
+  Lake compiles independent modules in parallel.
+- Only two actions shorten a full build: making a file *on the critical path* faster, or
+  removing a file from the critical path by cutting an unnecessary import.
+- Always measure before optimizing:
+  ```sh
+  lake build {{LIB}} Challenge Main 2>&1 | tee .agent/logs/build.log
+  python3 scripts/build_profile.py --root . --log .agent/logs/build.log
+  ```
+
+## 2. Module Boundaries & Rebuild Blast Radius
+
+Lake rebuilds every module that reaches a modified file through `public import` whenever that
+file's **public `.olean` interface** changes. The public `.olean` changes when:
+- Any `import` line is added or removed on the file itself (even a private `import`!),
+- Any public declaration is added or restated,
+- Any public theorem stops using `sorry` (the `.olean` records axioms used), or
+- `simp [f]` / `unfold f` creates a new public equation lemma `f.eq_1` in your file.
+
+It does **not** change when a complete proof, a `private` helper, or a docstring is edited.
+
+Therefore:
+1. **Opt every file into `module`** (`ModuleSystem.lean` enforces this on `.olean`s).
+2. **Never use `import all`** (`CheckImportAll.lean` refuses it).
+3. **Put proof-only imports in `Sec<N>_Imports.lean`** (as `public import`), which only `Sec<N>.lean`
+   imports privately (`import {{LIB}}.<Ch>.Sec<N>_Imports`). Adding a line there rebuilds only `Sec<N>.lean`.
+4. **Put volatile/speculative items in leaf files** (`_Printed.lean`, `_Isolated.lean`) that nothing imports.
+5. **Import the lowest file that defines what you need** and move general lemmas down to `{{LIB}}/ForMathlib/`.
+6. **Keep heavy external dependencies in a separate `[[lean_lib]]`** so ordinary PR/batch checks do not compile them.
+
+## 3. Types, Instances, and Elaboration Limits
+
+- **`def` + `inferInstanceAs` for structured types**, decided when the type is written. Provide
+  characterizing lemmas (`mem_…_iff`, `…_apply`, `…_def`) and never unfold in proofs.
+- **Zero `set_option` / limit raises.** If a proof exceeds default heartbeats:
+  1. Profile locally (never commit `set_option profiler true in`) or time with `time lake lean <file>`.
+  2. Split long proofs (>50 lines) into focused `private` lemmas (placed in their own `section` so universe parameter names of later declarations do not shift).
+  3. Replace bare `simp` / `simpa` with `simp only [...]`.
+  4. Pin slow topological/algebraic instances once via `have` / `letI` (instance search dominates slow modules).
+  5. Replace `change` / `show` across coercions with explicit rewrite lemmas.
+  6. State tricky unifications as a private lemma over abstract spaces and apply it.
+
+## 4. Build Cadence & Caching
+
+- **Agents build only their own module** (`lake build {{LIB}}.<Ch>.<File>`), never the full library.
+- **Always use `lake lean` for single-file / scratch checks**, never `lake env lean`.
+- **One full build per batch:** merge parallel proof/restatement branches topologically, build once, run fixers on failing modules, verify invariants, fast-forward `main`, and refresh the shared seed build.
+- **Share compiled dependencies and copy the seed build** (`cp -a --reflink=auto`) into every worktree so agents start warm.
+- **Never run `lake update` or `lake exe cache get`** inside a worker worktree; if `lake build` starts compiling Mathlib, stop immediately and report a setup error.

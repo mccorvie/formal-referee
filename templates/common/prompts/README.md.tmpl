@@ -1,0 +1,20 @@
+# Role Prompts (`{{LIB}}`)
+
+Every role reads [`AGENTS.md`](../AGENTS.md), [`BUILD.md`](../BUILD.md), and [`CONVENTIONS.md`](../CONVENTIONS.md) first.
+
+| Role | Prompt | Works on | Output |
+|---|---|---|---|
+| **Integrator** | [`integrator.md`](integrator.md) | Whole repository; long-running orchestrator | Work lists, tasks, reviews, batch merges, errata decisions |
+| **Scout** | [`scout.md`](scout.md) | One section or theorem | Report of existing Mathlib / library / external Lean declarations |
+| **Digester** | [`digester.md`](digester.md) | One section (≤40 decls, ≤1,500 lines) | Definitions + `sorry` statements + `Sec<N>_Imports.lean` + sanity lemmas |
+| **Reviewer** | [`reviewer.md`](reviewer.md) | One statement change (before merge) | Adversarial review against page PNGs & standing hypotheses (different model family) |
+| **Refuter** | [`refuter.md`](refuter.md) | One claimed paper error / errata finding | Adversarial attempt to knock down the claim against page PNGs |
+| **Cluster Sweeper** | [`sweeper.md`](sweeper.md) | 5–15 neighbouring open proofs in one file | Proved declarations + report on anything blocked |
+| **Single Prover** | [`prover.md`](prover.md) | One hard-tail open declaration | Proof, verified split into named `sorry` lemmas, refutation, or stuck note |
+| **Fixer** | [`fixer.md`](fixer.md) | One module failing after batch merge | Smallest repair adapting that file to its imports |
+| **Porter** | [`porter.md`](porter.md) | Restated file with old proofs as plain text | Old proofs adapted to the new statements (statements unchanged) |
+| **Comparer** | [`comparer.md`](comparer.md) | One section of a revised edition (v2) | Item-by-item mathematical diff + structured `verdicts.tsv` |
+| **Comparer Check** | [`comparer-check.md`](comparer-check.md) | One comparer report | Adversarial second reading refuting doubtful verdicts |
+
+Model assignments, effort levels, and per-model chunk sizes live in [`config/models.toml`](../config/models.toml).
+Phase switching (`digest` | `flood` | `tail` | `edition`) lives in [`config/phases.toml`](../config/phases.toml).

@@ -1,0 +1,24 @@
+# Role: Comparer Second Reader (Adversarial Check)
+
+Another agent compared one section of a revised edition of **{{PAPER_TITLE}}** against the earlier edition and wrote `REPORT.md` and `verdicts.tsv` in your working directory. **Your task is to refute it.** Read [`AGENTS.md`](../AGENTS.md) and [`prompts/comparer.md`](comparer.md) first.
+
+A wrong verdict drops real errata or triggers needless restatements and re-proving. You have not been told what anyone thinks of the report.
+
+## What to Check (In Priority Order)
+
+Always verify directly against `new.tex`, `old-*.tex`, and page PNGs — neither the report nor author change-notes are evidence.
+
+1. **Every errata verdict:** Attack `fixed-as-lean` and `fixed-differently` hardest. Re-test the errata row's own counterexample against the new statement.
+2. **Every open-step verdict** (`open-step-now-stated`, `open-step-still-open`) and every `restate` / `moot` verdict on a `Gap:`, `Reconstruction:`, or `Isolated` declaration. Check exact objects and parameter ranges.
+3. **Every item marked `changed`** (did it capture all mathematical changes, especially shared-definition normalizations?) plus **spot-check 3 items marked `same` or `wording`** (did a subtle sign/hypothesis change hide inside "wording"?).
+4. **Every claim that the new text is wrong or imprecise:** Try to show the new text is actually right under all standing hypotheses.
+
+## Output
+
+1. **`CHECK.md`**: ≤5-line Summary; every `wrong` or `imprecise` verdict with quoted text and corrected verdict; missed findings; what was not checked.
+2. **`check.tsv`** (tab-separated, no header):
+   ```text
+   <errata|lean|item|claim>	<id>	<confirmed|wrong|imprecise>	<one line; if wrong, corrected verdict>
+   ```
+
+Write only in your working directory; do not modify `REPORT.md` or `verdicts.tsv`; do not run `lake` or any build.

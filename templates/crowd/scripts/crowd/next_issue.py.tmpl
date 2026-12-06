@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""Pick the next open, unclaimed proof issue ordered bottom-up by module import depth.
+
+Uses REST pagination (`gh api --paginate`) so repositories with >1,000 issues are never
+truncated, and excludes issues labeled `claimed`, `blocked`, `stuck`, `gap`, `open-problem`,
+`standard-result`, or `integrator`, as well as issues already referenced by an open PR.
+
+    python3 scripts/crowd/next_issue.py [--count 5] [--file {{LIB}}/Sec1.lean] [--json]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+LIB = "{{LIB}}"
+EXCLUDED_LABELS = {"claimed", "blocked", "stuck", "gap", "open-problem", "standard-result", "integrator"}
+IMPORT_RE = re.compile(rf"^\s*(?:public\s+)?import\s+({re.escape(LIB)}(?:\.[A-Za-z0-9_]+)*)\b", re.M)
+FILE_REF_RE = re.compile(rf"\b({re.escape(LIB)}/[A-Za-z0-9_/]+\.lean)\b")
+CLOSE_REF_RE = re.compile(r"(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)", re.I)
+
+
+def module_depths(root: Path) -> dict[str, int]:
+    lib_dir = root / LIB
+    imports: dict[str, list[str]] = {}
+    if not lib_dir.is_dir():
+        return {}
+    for p in sorted(lib_dir.rglob("*.lean")):
+        if "External" in p.parts:
+            continue
+        mod = ".".join(p.relative_to(root).with_suffix("").parts)
+        text = p.read_text(encoding="utf-8", errors="replace")
+        imports[mod] = [m for m in IMPORT_RE.findall(text) if m != mod]
+
+    memo: dict[str, int] = {}
+    visiting: set[str] = set()
+
+    def depth(mod: str) -> int:
+        if mod in memo:
+            return memo[mod]
+        if mod in visiting or mod not in imports:
+            return 0
+        visiting.add(mod)
+        d = 0 if not imports[mod] else 1 + max((depth(dep) for dep in imports[mod]), default=0)
+        visiting.discard(mod)
+        memo[mod] = d
+        return d
+
+    return {m: depth(m) for m in imports}
+
+
+def gh_api_list(path: str) -> list[dict]:
+    r = subprocess.run(["gh", "api", "--paginate", path], capture_output=True, text=True, check=True)
+    text = r.stdout.strip()
+    if not text:
+        return []
+    # `gh api --paginate` may concatenate multiple JSON arrays (`][`)
+    if "]\n[" in text or "][" in text:
+        merged: list[dict] = []
+        dec = json.JSONDecoder()
+        idx = 0
+        while idx < len(text):
+            while idx < len(text) and text[idx].isspace():
+                idx += 1
+            if idx >= len(text):
+                break
+            chunk, idx = dec.raw_decode(text, idx)
+            if isinstance(chunk, list):
+                merged.extend(chunk)
+        return merged
+    data = json.loads(text)
+    return data if isinstance(data, list) else [data]
+
+
+def extract_file(issue: dict) -> str:
+    text = f"{issue.get('title', '')}\n{issue.get('body', '')}"
+    m = FILE_REF_RE.search(text)
+    return m.group(1) if m else ""
+
+
+def file_to_module(rel: str) -> str:
+    return rel[:-5].replace("/", ".") if rel.endswith(".lean") else ""
+
+
+def rank_issues(
+    issues: list[dict],
+    open_prs: list[dict],
+    depths: dict[str, int],
+    file_filter: str = "",
+) -> list[dict]:
+    pr_refs: set[int] = set()
+    for pr in open_prs:
+        text = f"{pr.get('title', '')} {pr.get('body', '')}"
+        for n in CLOSE_REF_RE.findall(text):
+            pr_refs.add(int(n))
+
+    candidates: list[dict] = []
+    for issue in issues:
+        if issue.get("pull_request"):
+            continue
+        num = int(issue["number"])
+        if num in pr_refs:
+            continue
+        labels = {l["name"] for l in issue.get("labels", [])}
+        if labels & EXCLUDED_LABELS:
+            continue
+        rel = extract_file(issue)
+        if file_filter and rel != file_filter:
+            continue
+        mod = file_to_module(rel)
+        depth = depths.get(mod, 999)
+        candidates.append({
+            "number": num,
+            "title": issue.get("title", ""),
+            "file": rel,
+            "module": mod,
+            "import_depth": depth,
+            "labels": sorted(labels),
+            "url": issue.get("html_url", ""),
+        })
+
+    candidates.sort(key=lambda c: (c["import_depth"], c["file"], c["number"]))
+    return candidates
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description="List next unclaimed proof issues ordered bottom-up.")
+    p.add_argument("--repo", default=os.environ.get("GH_REPO", "{{REPO}}"))
+    p.add_argument("--root", default=".")
+    p.add_argument("--label", default="proof", help="Required GitHub label (empty for all).")
+    p.add_argument("--file", default="", help="Restrict to a single library file path.")
+    p.add_argument("--count", type=int, default=10)
+    p.add_argument("--json", action="store_true")
+    args = p.parse_args(argv)
+
+    depths = module_depths(Path(args.root).resolve())
+    q = f"repos/{args.repo}/issues?state=open&per_page=100"
+    if args.label:
+        q += f"&labels={args.label}"
+    issues = gh_api_list(q)
+    prs = gh_api_list(f"repos/{args.repo}/pulls?state=open&per_page=100")
+    ranked = rank_issues(issues, prs, depths, file_filter=args.file)[: args.count]
+
+    if args.json:
+        print(json.dumps(ranked, indent=2))
+    else:
+        if not ranked:
+            print("No eligible open proof issues found.")
+            return 0
+        for item in ranked:
+            print(f"#{item['number']:<5d} depth={item['import_depth']:<3d} {item['file'] or '-':<40s} {item['title']}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

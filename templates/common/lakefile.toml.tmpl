@@ -1,0 +1,42 @@
+name = "{{LIB}}"
+version = "0.1.0"
+license = "Apache-2.0"
+defaultTargets = ["{{LIB}}", "Challenge", "Main"]
+# Pure Lean package: cached module outputs are reusable across platforms.
+platformIndependent = true
+
+[leanOptions]
+pp.unicode.fun = true
+autoImplicit = false
+relaxedAutoImplicit = false
+maxSynthPendingDepth = 3
+# Off for build time: on declarations with many section hypotheses over large types,
+# this linter has taken 20 minutes on a single four-line proof.
+linter.unusedSectionVars = false
+
+# Uncomment and pin Mathlib when formalizing against Mathlib:
+# [[require]]
+# name = "mathlib"
+# scope = "leanprover-community"
+# rev = "{{LEAN_VERSION}}"
+
+# Keep heavy optional external dependencies in their own [[lean_lib]] so PR checks
+# (`lake build {{LIB}} Challenge Main`) never have to compile 1,000+ external modules.
+# [[lean_lib]]
+# name = "{{LIB}}ExternalHeavy"
+# globs = ["{{LIB}}ExternalHeavy.+"]
+
+[[lean_lib]]
+name = "{{LIB}}"
+# Every module under {{LIB}}/ (plus the empty root {{LIB}}.lean) is built automatically
+# so concurrent PRs never conflict on an import list.
+globs = ["{{LIB}}", "{{LIB}}.+"]
+
+# Comparator targets: `Challenge` states the target theorems, `Main` proves them.
+[[lean_lib]]
+name = "Challenge"
+roots = ["Statements", "Challenge"]
+
+[[lean_lib]]
+name = "Main"
+roots = ["Main"]

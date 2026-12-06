@@ -1,0 +1,24 @@
+name = "FixtureLib"
+version = "0.1.0"
+license = "Apache-2.0"
+defaultTargets = ["FixtureLib", "Challenge", "Main"]
+platformIndependent = true
+
+[leanOptions]
+pp.unicode.fun = true
+autoImplicit = false
+relaxedAutoImplicit = false
+maxSynthPendingDepth = 3
+linter.unusedSectionVars = false
+
+[[lean_lib]]
+name = "FixtureLib"
+globs = ["FixtureLib", "FixtureLib.+"]
+
+[[lean_lib]]
+name = "Challenge"
+roots = ["Statements", "Challenge"]
+
+[[lean_lib]]
+name = "Main"
+roots = ["Main"]

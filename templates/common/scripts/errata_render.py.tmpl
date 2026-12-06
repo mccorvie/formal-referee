@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""Render `ERRATA.md` from `errata/entries/*.json`, computing each row's status from Lean.
+
+Also performs bidirectional verification against `Deviation:` docstrings in `{{LIB}}/`
+so undocumented deviations and orphaned errata rows are caught mechanically.
+
+    python3 scripts/errata_render.py [--root .] [--deps-json PATH] [--apply] [--check]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+
+LIB = "{{LIB}}"
+DEV_RE = re.compile(r"Deviation:[^\n]*")
+ID_REF_RE = re.compile(r"\b([A-Z]-?\d+)\b")
+
+
+def load_entries(root: Path) -> list[dict]:
+    entries_dir = root / "errata" / "entries"
+    if not entries_dir.is_dir():
+        return []
+    out: list[dict] = []
+    for p in sorted(entries_dir.glob("*.json")):
+        if p.name.startswith("_"):
+            continue
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if not data.get("withdrawn"):
+            out.append(data)
+    return sorted(out, key=lambda d: (d.get("chapter", ""), str(d.get("page", "")), d.get("id", "")))
+
+
+def compute_lean_status(entry: dict, deps: dict[str, dict]) -> str:
+    if not deps:
+        return entry.get("status_hint", "uncomputed")
+    ref = entry.get("refutation_name", "")
+    if ref and ref in deps:
+        if not deps[ref].get("s"):
+            return "refuted-in-lean"
+        return "refutation-open"
+    names = entry.get("lean_names") or []
+    if not names:
+        return "not-stated"
+    present = [n for n in names if n in deps]
+    if not present:
+        return "missing-in-lean"
+    open_cnt = sum(1 for n in present if deps[n].get("s"))
+    if open_cnt == 0:
+        return "proved"
+    return f"open ({open_cnt}/{len(present)} sorry)"
+
+
+def scan_deviation_refs(root: Path, lib: str) -> tuple[set[str], list[tuple[str, int, str]]]:
+    cited: set[str] = set()
+    uncited: list[tuple[str, int, str]] = []
+    base = root / lib
+    if not base.is_dir():
+        return cited, uncited
+    for f in sorted(base.rglob("*.lean")):
+        if "External" in f.parts:
+            continue
+        for lineno, line in enumerate(f.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+            m = DEV_RE.search(line)
+            if not m:
+                continue
+            ids = ID_REF_RE.findall(m.group(0))
+            if ids:
+                cited.update(ids)
+            else:
+                uncited.append((str(f.relative_to(root)), lineno, m.group(0).strip()[:100]))
+    return cited, uncited
+
+
+def render_markdown(entries: list[dict], deps: dict[str, dict]) -> str:
+    lines = [
+        "# Errata & Findings Log (`{{LIB}}`)",
+        "",
+        "*Generated automatically by `scripts/errata_render.py` from `errata/entries/*.json`. Do not edit by hand.*",
+        "",
+        f"Total active entries: **{len(entries)}**",
+        "",
+        "| ID | Chapter | Item & Page | Kind | Lean Status | Summary & Evidence | Wording That Would Settle It | Checked By |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
+    for e in entries:
+        status = compute_lean_status(e, deps)
+        checked = ", ".join(e.get("checked_by") or []) or "—"
+        def esc(s: object) -> str:
+            return str(s or "—").replace("|", "\\|").replace("\n", " ")
+        lines.append(
+            f"| {esc(e['id'])} | {esc(e.get('chapter'))} | {esc(e.get('item'))}, p. {esc(e.get('page'))} "
+            f"| `{esc(e.get('kind'))}` | `{esc(status)}` "
+            f"| {esc(e.get('summary'))} ({esc(e.get('evidence'))}) "
+            f"| {esc(e.get('settlement_wording'))} | {esc(checked)} |"
+        )
+    lines.append("")
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description="Render ERRATA.md from per-entry JSON files.")
+    p.add_argument("--root", default=".", help="Repository root.")
+    p.add_argument("--lib", default=LIB)
+    p.add_argument("--deps-json", help="Optional Deps.lean JSONL/JSON dump for live status computation.")
+    p.add_argument("--apply", action="store_true", help="Write ERRATA.md.")
+    p.add_argument("--check", action="store_true", help="Exit 1 if ERRATA.md is stale or Deviation refs mismatch.")
+    args = p.parse_args(argv)
+
+    root = Path(args.root).resolve()
+    deps: dict[str, dict] = {}
+    if args.deps_json and Path(args.deps_json).is_file():
+        raw = Path(args.deps_json).read_text(encoding="utf-8").strip()
+        if raw:
+            lines = [ln for ln in raw.splitlines() if ln.strip()]
+            if len(lines) > 1 and all(ln.lstrip().startswith("{") for ln in lines):
+                for line in lines:
+                    d = json.loads(line)
+                    if isinstance(d, dict) and "n" in d:
+                        deps[d["n"]] = d
+            else:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    if "n" in parsed and isinstance(parsed["n"], str):
+                        deps[parsed["n"]] = parsed
+                    else:
+                        deps = parsed
+                elif isinstance(parsed, list):
+                    for d in parsed:
+                        if isinstance(d, dict) and "n" in d:
+                            deps[d["n"]] = d
+
+    entries = load_entries(root)
+    md = render_markdown(entries, deps)
+    target = root / "ERRATA.md"
+    if args.apply:
+        target.write_text(md, encoding="utf-8")
+        print(f"Rendered {target} ({len(entries)} entries)")
+
+    if args.check:
+        rc = 0
+        if not target.is_file() or target.read_text(encoding="utf-8") != md:
+            print("errata_render: ERRATA.md is out of date; run `python3 scripts/errata_render.py --apply`", file=sys.stderr)
+            rc = 1
+        entry_ids = {e["id"] for e in entries}
+        cited, uncited = scan_deviation_refs(root, args.lib)
+        unknown = sorted(cited - entry_ids)
+        if unknown:
+            print(f"errata_render: Deviation docstrings cite unknown errata IDs: {', '.join(unknown)}", file=sys.stderr)
+            rc = 1
+        if uncited:
+            for path, ln, text in uncited[:10]:
+                print(f"errata_render: {path}:{ln}: Deviation without errata ID: {text}", file=sys.stderr)
+            rc = 1
+        return rc
+
+    if not args.apply:
+        sys.stdout.write(md)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Zero-legacy-debt text & static lint for {{LIB}}.
+#
+#   scripts/lint.sh           check this checkout
+#   scripts/lint.sh <dir>     check another tree with this checkout's rules (used by CI/verdict,
+#                             which never execute scripts from an untrusted pull request)
+set -uo pipefail
+script_dir="$(cd "$(dirname "$0")" && pwd)"
+root="${1:-$(dirname "$script_dir")}"
+cd "$root" || exit 2
+
+LIB="{{LIB}}"
+[ -d "$LIB" ] || { echo "lint: no $LIB directory in $PWD" >&2; exit 2; }
+
+targets=("$LIB")
+[ -e Main.lean ] && targets+=(Main.lean)
+
+status=0
+
+# 1. Soundness escapes & forbidden axioms/options (never allowed anywhere).
+forbidden='^[[:space:]]*(private |protected |public |noncomputable |unsafe )*(axiom|opaque)[[:space:]]|native_decide|decide[[:space:]]*\+native|bv_decide|ofReduceBool|ofReduceNat|trustCompiler|implemented_by|@\[extern|^[[:space:]]*unsafe[[:space:]]|set_option[[:space:]]+debug\.|skipKernelTC|sorryAx|^[[:space:]]*(public[[:space:]]+)?meta[[:space:]]+import\b'
+grep -rnE --include='*.lean' "$forbidden" "${targets[@]}" && status=1
+
+# 2. Code that executes at build time (excluded only for human-reviewed External/).
+buildtime='#eval\b|run_cmd\b|run_elab\b|run_meta\b|run_tac\b|by_elab\b|\bd?simproc\b|^[[:space:]]*(builtin_)?initialize\b|^[[:space:]]*(local |scoped )?elab(_rules)?\b|@\[(command_elab|term_elab|tactic|init)\b|^[[:space:]]*(local |scoped )?(macro|macro_rules|syntax)\b'
+grep -rnE --include='*.lean' --exclude-dir=External "$buildtime" "${targets[@]}" && status=1
+
+# 3. Zero-exception `set_option` and heartbeat-measurement ban in library code.
+# Heartbeat measurement commands (`#count_heartbeats!`, `guard_min_heartbeats`) disable
+# limits internally; `set_option` enables maxHeartbeats raises, linter silencing, or Elab.async=false.
+# Note: `set_option profiler true in` is for local scratch debugging only and must never be committed.
+optban='^[[:space:]]*set_option[[:space:]]+|#count_heartbeats!?|\bguard_min_heartbeats\b'
+grep -rnE --include='*.lean' --exclude-dir=External "$optban" "${targets[@]}" && status=1
+
+# 4. Raw `Expr` printing ban in project Lean code (`repr` on Expr causes 70 GB OOMs).
+rawexpr='IO\.println[[:space:]]*\([[:space:]]*repr\b'
+grep -rnE --include='*.lean' --exclude-dir=External "$rawexpr" "${targets[@]}" && status=1
+
+# 5. Standing `variable` Prop-hypothesis lint (catches hypotheses Lean silently drops).
+if [ -f "$script_dir/prop_var_lint.py" ]; then
+  python3 "$script_dir/prop_var_lint.py" "$root/$LIB" || status=1
+fi
+
+if [ "$status" != 0 ]; then
+  echo "lint: FAILED (see AGENTS.md, \"Rules for Lean code\")" >&2
+  exit 1
+fi
+echo "lint: ok"

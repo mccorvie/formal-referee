@@ -1,0 +1,392 @@
+#!/usr/bin/env python3
+"""Local Git batch integrator: topological merge, single full build, fixer loop, landing checks, fast-forward.
+
+Generalizes `batch_merge.py` + `fix_loop.sh` + `checks.sh` + `land.sh`:
+  1. Enforces the barrier rule: statement/definition/import batches land and rebuild the seed
+     before proof-only batches above them.
+  2. Orders ready task branches topologically by `import_depth` and squash-merges onto `main`
+     inside a dedicated `batch` staging worktree.
+  3. Runs ONE full build (`lake build {{LIB}} Challenge Main`).
+  4. On failing modules, runs parallel Fixer agents (or `--fixer-cmd` hook for testing) in a
+     bounded loop until the full build passes.
+  5. Runs computed landing invariants (`checks.py`, `Axioms.lean --allow-sorry`, `ModuleSystem.lean`,
+     `lint.sh`, `AbbrevSizes.lean`, `coercion_scan.py`).
+  6. With `--apply`: fast-forwards `main`, refreshes the shared seed build atomically under `flock`,
+     updates SQLite (`batches`, `tasks`, `declarations`), and re-renders `ERRATA.md`.
+
+    python3 scripts/local/integrate.py [--root .] [--apply] [--only 1,2] [--max-fix-rounds 3]
+        [--fixer-cmd "script {worktree} {file} {module}"] [--allow-closure-change]
+"""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+import tomllib
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+SCRIPTS = HERE.parent
+sys.path.insert(0, str(SCRIPTS))
+sys.path.insert(0, str(HERE))
+import checks  # noqa: E402
+import db  # noqa: E402
+import sync  # noqa: E402
+from providers import get_adapter, load_role_config  # noqa: E402
+from runtime.telemetry import append_event  # noqa: E402
+
+LIB = "{{LIB}}"
+
+
+def run(cmd: list[str], cwd: Path, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True)
+
+
+def git(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    r = run(["git", "-c", "core.fsmonitor=false", *args], cwd=cwd)
+    if check and r.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)} failed: {r.stderr.strip()}")
+    return r
+
+
+def parse_failed_modules(build_output: str, lib: str) -> list[str]:
+    failed: list[str] = []
+    in_summary = False
+    for line in build_output.splitlines():
+        if "Some required targets logged failures" in line:
+            in_summary = True
+            continue
+        if in_summary and line.startswith("- "):
+            mod = line[2:].strip()
+            if mod.startswith(f"{lib}."):
+                failed.append(mod)
+    if not failed:
+        for m in re.finditer(rf"(?:error:|✖[^\n]*Building)\s+({re.escape(lib)}(?:\.[A-Za-z0-9_]+)+)", build_output):
+            if m.group(1) not in failed:
+                failed.append(m.group(1))
+    if not failed:
+        for m in re.finditer(rf"({re.escape(lib)}/[A-Za-z0-9_/]+)\.lean:\d+:\d+:\s*error:", build_output):
+            mod = m.group(1).replace("/", ".")
+            if mod not in failed:
+                failed.append(mod)
+    return failed
+
+
+def run_fixer(root: Path, wt: Path, mod: str, errs: str, fixer_cmd: str = "") -> bool:
+    file_rel = mod.replace(".", "/") + ".lean"
+    if fixer_cmd:
+        cmd = shlex.split(fixer_cmd.format(worktree=str(wt), file=file_rel, module=mod, root=str(root)))
+        r = run(cmd, cwd=wt)
+        return r.returncode == 0
+
+    cfg_path = root / "config" / "project.toml"
+    cfg = tomllib.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else {}
+    wall = bool(cfg.get("project", {}).get("wall", False))
+    spec, prov_cfg = load_role_config(root, "fixer")
+    adapter = get_adapter(spec.provider, prov_cfg)
+    fixer_prompt = (root / "prompts" / "fixer.md").read_text(encoding="utf-8")
+    prompt = (
+        f"{fixer_prompt}\n\n---\n\n"
+        f"Target file: `{file_rel}` (module `{mod}`).\n"
+        f"Pre-batch main checkout (read-only): `{root}`.\n\n"
+        f"First build errors:\n```\n{errs[:3000]}\n```\n"
+    )
+    cmd, env = adapter.build_command(
+        prompt_text=prompt,
+        worktree=wt,
+        main_dir=root,
+        model=spec.model,
+        effort=spec.effort,
+        role="fixer",
+        wall=wall,
+    )
+    r = run(cmd, cwd=wt, env=env)
+    return r.returncode == 0
+
+
+def integrate_batch(
+    root: Path,
+    *,
+    apply: bool = False,
+    only_ids: set[int] | None = None,
+    max_fix_rounds: int = 3,
+    fixer_cmd: str = "",
+    allow_closure_change: bool = False,
+) -> tuple[bool, dict]:
+    db.init_db(root)
+    cfg = checks.load_config(root)
+    lib = cfg.get("project", {}).get("lib_name") or LIB
+    abbrev_fail = int(cfg.get("guards", {}).get("abbrev_fail_nodes", 1_000_000))
+
+    conn = db.connect(root)
+    try:
+        rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM tasks WHERE status = 'ready' ORDER BY import_depth ASC, priority ASC, id ASC"
+            )
+        ]
+    finally:
+        conn.close()
+
+    if only_ids:
+        rows = [r for r in rows if r["id"] in only_ids]
+    if not rows:
+        return True, {"merged": [], "skipped": [], "status": "empty"}
+
+    # Barrier rule: separate statement/definition-changing tasks from proof-only tasks.
+    barrier_tasks = [r for r in rows if r["restate"] or r["role"] == "digester"]
+    selected = barrier_tasks if barrier_tasks else rows
+    is_barrier_batch = bool(barrier_tasks)
+
+    base_sha = git(root, "rev-parse", "HEAD").stdout.strip()
+    wt_root = root.parent / f"{root.name}-wt"
+    wt_root.mkdir(parents=True, exist_ok=True)
+    batch_wt = wt_root / "batch"
+    staging_branch = f"integrate/batch-{int(time.time())}"
+
+    if batch_wt.exists():
+        git(root, "worktree", "remove", "--force", str(batch_wt), check=False)
+        shutil.rmtree(batch_wt, ignore_errors=True)
+
+    git(root, "worktree", "add", "-q", "-B", staging_branch, str(batch_wt), base_sha)
+    (batch_wt / ".lake").mkdir(exist_ok=True)
+    if (root / ".lake" / "packages").exists():
+        os.symlink(root / ".lake" / "packages", batch_wt / ".lake" / "packages")
+    seed_build = wt_root / "seed" / ".lake" / "build"
+    src_build = seed_build if seed_build.is_dir() else (root / ".lake" / "build")
+    if src_build.is_dir():
+        run(["cp", "-a", "--reflink=auto", str(src_build), str(batch_wt / ".lake" / "build")], cwd=root)
+
+    # Record pre-batch signatures for statement-closure invariant
+    old_sigs_path = root / ".formalizer" / "base" / f"sigs-prebatch-{base_sha[:12]}.txt"
+    old_sigs_path.parent.mkdir(parents=True, exist_ok=True)
+    pre_sig = run([str(batch_wt / "scripts" / "signatures.sh"), "--all"], cwd=batch_wt)
+    if pre_sig.returncode == 0:
+        old_sigs_path.write_text(pre_sig.stdout, encoding="utf-8")
+
+    # Record batch row in SQLite BEFORE mutating (crash recovery!)
+    conn = db.connect(root)
+    try:
+        cur = conn.execute(
+            "INSERT INTO batches(base_sha, staging_branch, status, member_task_ids_json, created_at) VALUES (?, ?, 'merging', ?, ?)",
+            (base_sha, staging_branch, json.dumps([r["id"] for r in selected]), db.utc_now()),
+        )
+        batch_id = int(cur.lastrowid)
+    finally:
+        conn.close()
+
+    merged_tasks: list[dict] = []
+    skipped_tasks: list[dict] = []
+    for t in selected:
+        branch = t["branch"] or f"task/{t['id']}"
+        m = git(batch_wt, "merge", "--squash", branch, check=False)
+        if m.returncode != 0:
+            git(batch_wt, "reset", "-q", "--hard", check=False)
+            skipped_tasks.append({"id": t["id"], "branch": branch, "reason": "textual merge conflict"})
+            continue
+        title = git(root, "log", "-1", "--format=%s", branch, check=False).stdout.strip() or f"task {t['id']}"
+        c = git(
+            batch_wt,
+            "-c", "user.name=formal-referee",
+            "-c", "user.email=formal-referee@local",
+            "commit", "-q", "-m", title,
+            check=False,
+        )
+        if c.returncode != 0:
+            git(batch_wt, "reset", "-q", "--hard", check=False)
+            skipped_tasks.append({"id": t["id"], "branch": branch, "reason": "empty commit"})
+            continue
+        merged_tasks.append(t)
+
+    if not merged_tasks:
+        conn = db.connect(root)
+        try:
+            conn.execute("UPDATE batches SET status = 'aborted' WHERE id = ?", (batch_id,))
+        finally:
+            conn.close()
+        return False, {"batch_id": batch_id, "merged": [], "skipped": skipped_tasks, "status": "no_clean_merges"}
+
+    # Full build + bounded Fixer loop
+    t0 = time.time()
+    fix_rounds = 0
+    build_ok = False
+    last_build_out = ""
+    for rnd in range(max_fix_rounds + 1):
+        b = run(["lake", "build", lib, "Challenge", "Main"], cwd=batch_wt)
+        last_build_out = b.stdout + b.stderr
+        if b.returncode == 0:
+            build_ok = True
+            break
+        if rnd == max_fix_rounds:
+            break
+        failed_mods = parse_failed_modules(last_build_out, lib)
+        if not failed_mods:
+            break
+        fix_rounds += 1
+        for mod in failed_mods:
+            run_fixer(root, batch_wt, mod, last_build_out, fixer_cmd=fixer_cmd)
+        if git(batch_wt, "status", "--porcelain").stdout.strip():
+            git(batch_wt, "add", "-A")
+            git(
+                batch_wt,
+                "-c", "user.name=formal-referee",
+                "-c", "user.email=formal-referee@local",
+                "commit", "-q", "-m", f"Integration fix round {fix_rounds}: {', '.join(failed_mods)}",
+            )
+
+    build_duration = round(time.time() - t0, 2)
+    if not build_ok:
+        conn = db.connect(root)
+        try:
+            conn.execute(
+                "UPDATE batches SET status = 'failed', build_duration_s = ?, fix_rounds = ? WHERE id = ?",
+                (build_duration, fix_rounds, batch_id),
+            )
+        finally:
+            conn.close()
+        return False, {
+            "batch_id": batch_id,
+            "status": "build_failed",
+            "fix_rounds": fix_rounds,
+            "error": last_build_out[-2000:],
+        }
+
+    # Landing invariants: lint, coercion scan, ModuleSystem, Axioms, AbbrevSizes, Signatures, checks.py
+    for label, cmd in [
+        ("lint", [str(root / "scripts" / "lint.sh"), str(batch_wt)]),
+        ("coercion_scan", [sys.executable, str(root / "scripts" / "coercion_scan.py"), str(batch_wt)]),
+        ("module_system", ["lake", "env", "lean", "--run", str(root / "scripts" / "lean" / "ModuleSystem.lean"), "--lib", lib]),
+        ("axioms", ["lake", "env", "lean", "--run", str(root / "scripts" / "lean" / "Axioms.lean"), "--lib", lib, "--allow-sorry"]),
+    ]:
+        r = run(cmd, cwd=batch_wt)
+        if r.returncode != 0:
+            return False, {"batch_id": batch_id, "status": f"{label}_failed", "error": (r.stdout + r.stderr)[-1500:]}
+
+    ab = run([str(batch_wt / "scripts" / "abbrev_sizes.sh"), "--min", str(abbrev_fail)], cwd=batch_wt)
+    if ab.returncode == 0 and ab.stdout.strip():
+        return False, {"batch_id": batch_id, "status": "abbrev_failed", "error": ab.stdout[:1000]}
+
+    new_sigs_path = root / ".formalizer" / "base" / f"sigs-batch-{batch_id}.txt"
+    post_sig = run([str(batch_wt / "scripts" / "signatures.sh"), "--all"], cwd=batch_wt)
+    if post_sig.returncode != 0:
+        return False, {"batch_id": batch_id, "status": "signatures_failed", "error": post_sig.stderr[-1000:]}
+    new_sigs_path.write_text(post_sig.stdout, encoding="utf-8")
+
+    bad_defs = [l.split()[1] for l in post_sig.stdout.splitlines() if l.endswith(" SORRY")]
+    if bad_defs:
+        return False, {"batch_id": batch_id, "status": "sorry_in_defs", "error": ", ".join(bad_defs)}
+
+    checks_out = root / ".formalizer" / f"checks-batch-{batch_id}.json"
+    chk_cmd = [
+        sys.executable, str(root / "scripts" / "checks.py"),
+        "--work", str(batch_wt), "--lib", lib,
+        "--old-sigs", str(old_sigs_path), "--new-sigs", str(new_sigs_path),
+        "--out", str(checks_out),
+    ]
+    if not (allow_closure_change or is_barrier_batch):
+        chk_cmd.append("--fail-on-closure-change")
+    chk_r = run(chk_cmd, cwd=batch_wt)
+    if chk_r.returncode != 0:
+        return False, {"batch_id": batch_id, "status": "checks_failed", "error": (chk_r.stdout + chk_r.stderr)[-1500:]}
+
+    landed_sha = ""
+    if apply:
+        git(root, "merge", "--ff-only", staging_branch)
+        landed_sha = git(root, "rev-parse", "HEAD").stdout.strip()
+        # Atomically refresh seed & main build under flock
+        lock_file = root / ".formalizer" / "seed.lock"
+        with lock_file.open("w") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            try:
+                seed = wt_root / "seed"
+                if seed.is_dir():
+                    git(seed, "checkout", "-q", "--detach", landed_sha)
+                    if (batch_wt / ".lake" / "build").is_dir():
+                        shutil.rmtree(seed / ".lake" / "build", ignore_errors=True)
+                        run(["cp", "-a", "--reflink=auto", str(batch_wt / ".lake" / "build"), str(seed / ".lake" / "build")], cwd=root)
+                        (seed / ".lake" / "built-at").write_text(f"{landed_sha}\n", encoding="utf-8")
+                if (batch_wt / ".lake" / "build").is_dir():
+                    shutil.rmtree(root / ".lake" / "build", ignore_errors=True)
+                    run(["cp", "-a", "--reflink=auto", str(batch_wt / ".lake" / "build"), str(root / ".lake" / "build")], cwd=root)
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+        conn = db.connect(root)
+        try:
+            now = db.utc_now()
+            conn.execute(
+                "UPDATE batches SET status = 'landed', build_duration_s = ?, fix_rounds = ?, landed_sha = ?, landed_at = ? WHERE id = ?",
+                (build_duration, fix_rounds, landed_sha, now, batch_id),
+            )
+            for t in merged_tasks:
+                conn.execute("UPDATE tasks SET status = 'landed', updated_at = ? WHERE id = ?", (now, t["id"]))
+            db.set_meta(conn, "seed_sha", landed_sha)
+            if is_barrier_batch:
+                db.set_meta(conn, "last_barrier_sha", landed_sha)
+        finally:
+            conn.close()
+
+        sync.sync_repo(root, lib=lib, no_build=True)
+        run([sys.executable, str(root / "scripts" / "errata_render.py"), "--root", str(root), "--apply"], cwd=root)
+
+    append_event(root, "merges", {
+        "batch_id": batch_id,
+        "applied": apply,
+        "merged_task_ids": [t["id"] for t in merged_tasks],
+        "skipped": skipped_tasks,
+        "build_duration_s": build_duration,
+        "fix_rounds": fix_rounds,
+        "landed_sha": landed_sha,
+    })
+
+    # Clean up staging worktree & branch after landing
+    if apply:
+        git(root, "worktree", "remove", "--force", str(batch_wt), check=False)
+        git(root, "branch", "-D", staging_branch, check=False)
+        for t in merged_tasks:
+            git(root, "branch", "-D", t["branch"] or f"task/{t['id']}", check=False)
+
+    return True, {
+        "batch_id": batch_id,
+        "status": "landed" if apply else "verified_dry_run",
+        "merged": [t["id"] for t in merged_tasks],
+        "skipped": skipped_tasks,
+        "build_duration_s": build_duration,
+        "fix_rounds": fix_rounds,
+        "landed_sha": landed_sha,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description="Batch-merge ready local task branches onto main.")
+    p.add_argument("--root", default=".")
+    p.add_argument("--apply", action="store_true", help="Fast-forward main and update SQLite.")
+    p.add_argument("--only", default="", help="Comma-separated ready task IDs to include.")
+    p.add_argument("--max-fix-rounds", type=int, default=3)
+    p.add_argument("--fixer-cmd", default="", help="Optional custom fixer command template for testing.")
+    p.add_argument("--allow-closure-change", action="store_true")
+    args = p.parse_args(argv)
+
+    only = {int(x) for x in args.only.split(",") if x.strip()} if args.only else None
+    ok, res = integrate_batch(
+        Path(args.root).resolve(),
+        apply=args.apply,
+        only_ids=only,
+        max_fix_rounds=args.max_fix_rounds,
+        fixer_cmd=args.fixer_cmd,
+        allow_closure_change=args.allow_closure_change,
+    )
+    print(json.dumps(res, indent=2))
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

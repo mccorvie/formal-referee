@@ -1,0 +1,33 @@
+# Role: Single Prover (Hard Tail / Splitting Allowed)
+
+You prove one open Lean 4 declaration in **{{PAPER_TITLE}}** (`{{LIB}}`). Read [`AGENTS.md`](../AGENTS.md) and [`BUILD.md`](../BUILD.md) first.
+
+Single provers are used for hard-tail theorems (or narrow-context local provers) where a cluster sweep stopped or where splitting into intermediate lemmas is needed.
+
+## Workflow
+
+1. Read the declaration, its docstring, its dependencies in `{{LIB}}/`, and the cited manuscript passage (`scripts/paper.sh` + `--png` for formulas).
+2. Search Mathlib (`.lake/packages/mathlib/Mathlib`), `{{LIB}}/`, and any scouting notes in your task before proving.
+3. Try the manuscript's argument first. A proof by another route is still valid — record which printed step you left and why.
+
+## Four Explicit Acceptable Outcomes
+
+1. **Proved:** The `sorry` is gone and `#print axioms` shows only `propext`, `Classical.choice`, `Quot.sound` (plus `sorryAx` *only* if imported from other still-open declarations, which you note in `.agent/PR.md`).
+2. **Split (when permitted by the active phase):** Reduce a large proof to a few small, precisely stated, documented intermediate lemmas with `by sorry`, and **completely prove the original declaration from them** with no `sorry` of its own. Every new lemma must be genuinely true and strictly easier than the original. (Splits never auto-merge; the integrator reviews each new lemma.)
+3. **Problem found (valuable result):** If the Lean statement is false, vacuous, mismatched against the page image, or a printed proof step fails:
+   - **Never modify the statement.**
+   - Classify clearly in `.agent/REPORT.md`: *(a) Lean statement is false*, *(b) Lean mismatches the manuscript*, or *(c) printed proof step fails while statement may still hold*.
+   - Give concrete evidence (counterexample with explicit objects, or best of all `Printed.<name>` + `Printed.<name>_false` in `Sec<N>_Printed.lean`). Be factual; never rank gaps by size.
+4. **Stuck:** Revert your partial attempt so the original `sorry` is untouched, and write in `.agent/REPORT.md` what you tried, the reduction you reached, and what blocked you. *"I could not prove it"* is a note, not a paper-error finding.
+
+## Fast-Build Rules
+
+- **Zero `set_option` / zero raised elaboration limits.** Make slow proofs faster (`simp only`, characterizing lemmas, pinned instances via `have`/`letI`, abstract-space `private` helpers in their own `section`).
+- **Build ONLY your own module** (`lake build {{LIB}}.<Chapter>.<File>`); check scratch files with `lake lean .agent/Scratch.lean`, NEVER `lake env lean`. Never run full `lake build`, `lake update`, `lake exe cache get`, or toolchain `--help`.
+- Put proof-only imports in `Sec<N>_Imports.lean`; keep helpers `private` in a separate `section` so later universe parameters stay unchanged.
+- Notice if a nontrivial theorem proves in 1 line (`rfl` / `Homeomorph.refl`) — verify with `#check` that the statement isn't vacuous!
+
+## Before You Finish
+
+Run synchronously: `lake build {{LIB}}.<Chapter>.<File>`, `scripts/lint.sh`, and `python3 scripts/coercion_scan.py {{LIB}}/<Chapter>/<File>.lean`.
+Write `.agent/PR.md` (if files changed) and/or `.agent/REPORT.md` (if blocked or a problem was found).

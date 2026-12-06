@@ -1,0 +1,567 @@
+#!/usr/bin/env python3
+"""Local task runner: worktree setup, seed copying, provider execution, quota resume, light hand-in.
+
+    python3 scripts/local/runner.py <task_id|next> [--setup|--handin|--resume]
+        [--provider P] [--model M] [--effort E] [--dry-run] [--no-build-seed]
+"""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import tomllib
+import uuid
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+SCRIPTS = HERE.parent
+sys.path.insert(0, str(SCRIPTS))
+sys.path.insert(0, str(HERE))
+import db  # noqa: E402
+import scheduler  # noqa: E402
+from providers import get_adapter, load_role_config  # noqa: E402
+from runtime.telemetry import append_event  # noqa: E402
+
+LIB = "{{LIB}}"
+
+
+def run(cmd: list[str], cwd: Path, env: dict[str, str] | None = None, timeout: int | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout)
+
+
+def git(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    r = run(["git", "-c", "core.fsmonitor=false", *args], cwd=cwd)
+    if check and r.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)} failed: {r.stderr.strip()}")
+    return r
+
+
+def project_cfg(root: Path) -> dict:
+    p = root / "config" / "project.toml"
+    return tomllib.loads(p.read_text(encoding="utf-8")) if p.is_file() else {}
+
+
+def worktree_root(root: Path) -> Path:
+    return root.parent / f"{root.name}-wt"
+
+
+def ensure_seed(root: Path, lib: str, base_sha: str, build_seed: bool = True) -> Path | None:
+    """Keep one shared built `seed` worktree so workers start warm via reflink copy."""
+    wt_root = worktree_root(root)
+    wt_root.mkdir(parents=True, exist_ok=True)
+    seed = wt_root / "seed"
+    lock_file = root / ".formalizer" / "seed.lock"
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    with lock_file.open("w") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            if not seed.exists():
+                git(root, "worktree", "add", "-q", "--detach", str(seed), base_sha)
+                (seed / ".lake").mkdir(exist_ok=True)
+                if (root / ".lake" / "packages").exists():
+                    os.symlink(root / ".lake" / "packages", seed / ".lake" / "packages")
+                if (root / ".lake" / "build").is_dir():
+                    run(["cp", "-a", "--reflink=auto", str(root / ".lake" / "build"), str(seed / ".lake" / "build")], cwd=root)
+            built_marker = seed / ".lake" / "built-at"
+            seed_sha = git(seed, "rev-parse", "HEAD").stdout.strip()
+            if build_seed and (not built_marker.exists() or seed_sha != base_sha):
+                git(seed, "checkout", "-q", "--detach", base_sha)
+                r = run(["lake", "build", lib], cwd=seed)
+                if r.returncode == 0:
+                    built_marker.write_text(f"{base_sha}\n", encoding="utf-8")
+                    # Cache base signatures once per commit SHA
+                    base_dir = root / ".formalizer" / "base"
+                    base_dir.mkdir(parents=True, exist_ok=True)
+                    sig_cache = base_dir / f"sigs-{base_sha}.txt"
+                    if not sig_cache.is_file():
+                        s = run([str(seed / "scripts" / "signatures.sh"), "--all"], cwd=seed)
+                        if s.returncode == 0:
+                            sig_cache.write_text(s.stdout, encoding="utf-8")
+            return seed if built_marker.exists() else None
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def ensure_base_signatures(root: Path, wt: Path, base_sha: str) -> Path:
+    base_dir = root / ".formalizer" / "base"
+    base_dir.mkdir(parents=True, exist_ok=True)
+    sig_cache = base_dir / f"sigs-{base_sha}.txt"
+    if sig_cache.is_file():
+        return sig_cache
+    s = run([str(wt / "scripts" / "signatures.sh"), "--all"], cwd=wt)
+    if s.returncode != 0:
+        raise RuntimeError(f"failed to dump base signatures at {base_sha}: {s.stderr[-1000:]}")
+    sig_cache.write_text(s.stdout, encoding="utf-8")
+    return sig_cache
+
+
+def render_prompt(root: Path, task: dict) -> str:
+    role = task["role"]
+    role_file = root / "prompts" / f"{role}.md"
+    if not role_file.is_file():
+        role_file = root / "prompts" / "prover.md"
+    decls = json.loads(task["target_decls_json"] or "[]")
+    lines = [
+        role_file.read_text(encoding="utf-8").rstrip(),
+        "",
+        "---",
+        "",
+        f"## Your Task (id={task['id']}, role={role}, scope={task['scope_type']})",
+        "",
+    ]
+    if task["target_file"]:
+        lines.append(f"- Target file: `{task['target_file']}`")
+    if decls:
+        lines.append(f"- Target declarations ({len(decls)}):")
+        for d in decls:
+            lines.append(f"  - `{d}`")
+    if task["helper_prefix"]:
+        lines.append(
+            f"- **Sharded file helper prefix:** Name every new `private` helper starting with `{task['helper_prefix']}` so parallel sweeps in this file cannot collide."
+        )
+    if task["restate"]:
+        lines.append("- **Restatement task:** Changing statements listed in this task is authorized.")
+    if task["notes"]:
+        lines.extend(["", "### Integrator Notes", "", task["notes"]])
+    return "\n".join(lines) + "\n"
+
+
+def acquire_machine_slot(max_slots: int) -> tuple[int, object]:
+    slot_dir = Path(os.environ.get("FR_SLOTS_DIR") or (Path.home() / ".cache" / "formal-referee" / "slots"))
+    slot_dir.mkdir(parents=True, exist_ok=True)
+    while True:
+        for k in range(1, max_slots + 1):
+            f = (slot_dir / f"slot-{k}.lock").open("w")
+            try:
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return k, f
+            except BlockingIOError:
+                f.close()
+        time.sleep(10)
+
+
+def setup_worktree(root: Path, task: dict, worker_id: str, build_seed: bool = True) -> tuple[Path, str]:
+    cfg = project_cfg(root)
+    lib = cfg.get("project", {}).get("lib_name") or LIB
+    base_sha = git(root, "rev-parse", "HEAD").stdout.strip()
+    seed = ensure_seed(root, lib, base_sha, build_seed=build_seed)
+    if seed is not None:
+        base_sha = git(seed, "rev-parse", "HEAD").stdout.strip()
+
+    wt = worktree_root(root) / f"{task['role']}-{task['id']}"
+    branch = task["branch"] or f"task/{task['id']}"
+    if wt.exists():
+        git(root, "worktree", "remove", "--force", str(wt), check=False)
+        shutil.rmtree(wt, ignore_errors=True)
+    git(root, "worktree", "add", "-q", "-B", branch, str(wt), base_sha)
+    (wt / ".lake").mkdir(exist_ok=True)
+    (wt / ".agent").mkdir(exist_ok=True)
+    if (root / ".lake" / "packages").exists():
+        os.symlink(root / ".lake" / "packages", wt / ".lake" / "packages")
+    build_src = (seed / ".lake" / "build") if (seed and (seed / ".lake" / "build").is_dir()) else (root / ".lake" / "build")
+    if build_src.is_dir():
+        run(["cp", "-a", "--reflink=auto", str(build_src), str(wt / ".lake" / "build")], cwd=root)
+
+    ensure_base_signatures(root, wt, base_sha)
+    (wt / ".agent" / "PROMPT.md").write_text(render_prompt(root, task), encoding="utf-8")
+
+    conn = db.connect(root)
+    try:
+        conn.execute(
+            "UPDATE tasks SET base_sha = ?, branch = ?, updated_at = ? WHERE id = ?",
+            (base_sha, branch, db.utc_now(), task["id"]),
+        )
+    finally:
+        conn.close()
+    return wt, base_sha
+
+
+def archive_logs_and_scratch(root: Path, wt: Path, task: dict) -> Path:
+    dest = root / ".agent" / "logs" / f"{task['role']}-{task['id']}"
+    dest.mkdir(parents=True, exist_ok=True)
+    for fname in ("log.txt", "last-message.md", "build.txt", "PR.md", "REPORT.md", "NOTES.md", "heartbeat.json"):
+        src = wt / ".agent" / fname
+        if src.is_file():
+            shutil.copy2(src, dest / fname)
+    # Preserve scratch Lean files whenever present (prevents losing scratch proofs cited in reports!)
+    scratch_dest = dest / "scratch"
+    for p in (wt / ".agent").rglob("*.lean"):
+        if p.stat().st_size <= 2 * 1024 * 1024:
+            rel = p.relative_to(wt / ".agent")
+            out = scratch_dest / rel
+            out.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(p, out)
+    return dest
+
+
+def handin_worktree(root: Path, task_id: int, keep_worktree: bool = False) -> tuple[bool, str]:
+    """Perform light hand-in: check paths, lint, module build, per-file compile time,
+    CheckImportAll, coercion_scan, ModuleSystem, AbbrevSizes, and base-SHA Signatures."""
+    cfg = project_cfg(root)
+    lib = cfg.get("project", {}).get("lib_name") or LIB
+    guards = cfg.get("guards", {})
+    abbrev_fail = int(guards.get("abbrev_fail_nodes", 1_000_000))
+    file_timeout = int(guards.get("per_file_compile_timeout_sec", 600))
+    forbidden_substrings = cfg.get("provenance", {}).get("forbidden_substrings") or []
+
+    conn = db.connect(root)
+    try:
+        row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if row is None:
+            return False, f"task {task_id} not found"
+        task = dict(row)
+    finally:
+        conn.close()
+
+    wt = worktree_root(root) / f"{task['role']}-{task['id']}"
+    if not wt.is_dir():
+        return False, f"worktree missing at {wt}"
+
+    base_sha = task["base_sha"] or git(wt, "rev-parse", "HEAD").stdout.strip()
+    git(wt, "add", "-A")
+    diff_stat = git(wt, "diff", "--cached", "--name-only").stdout.splitlines()
+    changed_files = [f for f in diff_stat if f]
+    report_file = wt / ".agent" / "REPORT.md"
+
+    def finish(ok: bool, status: str, reason: str, proofs_closed: int = 0) -> tuple[bool, str]:
+        log_dir = archive_logs_and_scratch(root, wt, task)
+        c = db.connect(root)
+        try:
+            c.execute(
+                "UPDATE tasks SET status = ?, report_path = ?, updated_at = ? WHERE id = ?",
+                (status, str(log_dir / "REPORT.md") if (log_dir / "REPORT.md").is_file() else "", db.utc_now(), task_id),
+            )
+        finally:
+            c.close()
+        if not keep_worktree:
+            git(root, "worktree", "remove", "--force", str(wt), check=False)
+            shutil.rmtree(wt, ignore_errors=True)
+        return ok, reason
+
+    if task["role"] == "scout" or not changed_files:
+        status = "landed" if task["role"] == "scout" else ("stuck" if report_file.is_file() else "failed")
+        return finish(task["role"] == "scout", status, "no code changes" + (" (report saved)" if report_file.is_file() else ""))
+
+    # 1. Role file boundary check
+    lib_pat = re.compile(rf"^{re.escape(lib)}/.*\.lean$")
+    stray = [
+        f for f in changed_files
+        if not (
+            (lib_pat.match(f) and not f.startswith(f"{lib}/External/"))
+            or f.startswith("attribution/entries/")
+            or f.startswith("errata/entries/")
+        )
+    ]
+    if stray:
+        return finish(False, "failed", f"disallowed file(s) modified: {', '.join(stray)}")
+
+    # 2. Provenance forbidden-substring check (if configured)
+    if forbidden_substrings:
+        staged_diff = git(wt, "diff", "--cached", "-U0").stdout
+        added_text = "\n".join(l[1:] for l in staged_diff.splitlines() if l.startswith("+") and not l.startswith("+++"))
+        for bad in forbidden_substrings:
+            if bad and bad.lower() in added_text.lower():
+                return finish(False, "failed", f"forbidden provenance reference matched: {bad!r}")
+
+    # 3. Static lint & lattice coercion scan
+    lint_r = run([str(root / "scripts" / "lint.sh"), str(wt)], cwd=wt)
+    if lint_r.returncode != 0:
+        return finish(False, "failed", f"lint failed:\n{(lint_r.stdout + lint_r.stderr)[-1200:]}")
+
+    lean_files = [f for f in changed_files if lib_pat.match(f) and (wt / f).is_file()]
+    if lean_files:
+        coer_r = run([sys.executable, str(root / "scripts" / "coercion_scan.py"), *[str(wt / f) for f in lean_files]], cwd=wt)
+        if coer_r.returncode != 0:
+            return finish(False, "failed", f"coercion scan failed:\n{(coer_r.stdout + coer_r.stderr)[-1000:]}")
+
+    # 4. Header-only CheckImportAll against base_sha (using temporary tree object)
+    tree_sha = git(wt, "write-tree").stdout.strip()
+    imp_r = run(
+        ["lean", "--run", str(root / "scripts" / "lean" / "CheckImportAll.lean"), "--lib", lib, base_sha, tree_sha],
+        cwd=wt,
+    )
+    if imp_r.returncode != 0:
+        return finish(False, "failed", f"CheckImportAll failed:\n{(imp_r.stdout + imp_r.stderr)[-1000:]}")
+
+    # 5. Light build: touched modules ONLY + per-file `lake lean` compile-time budget
+    touched_mods = [f[:-5].replace("/", ".") for f in lean_files]
+    if touched_mods:
+        bld = run(["lake", "build", *touched_mods], cwd=wt)
+        (wt / ".agent" / "build.txt").write_text(bld.stdout + bld.stderr, encoding="utf-8")
+        if bld.returncode != 0:
+            return finish(False, "failed", f"lake build failed:\n{(bld.stdout + bld.stderr)[-1500:]}")
+
+        for f in lean_files:
+            try:
+                chk = run(["lake", "lean", f], cwd=wt, timeout=file_timeout)
+            except subprocess.TimeoutExpired:
+                return finish(False, "failed", f"`lake lean {f}` exceeded {file_timeout}s budget")
+            if chk.returncode != 0:
+                return finish(False, "failed", f"`lake lean {f}` failed:\n{(chk.stdout + chk.stderr)[-1000:]}")
+
+        # 6. ModuleSystem check on touched modules
+        ms = run(
+            ["lake", "env", "lean", "--run", str(root / "scripts" / "lean" / "ModuleSystem.lean"), "--lib", lib, *touched_mods],
+            cwd=wt,
+        )
+        if ms.returncode != 0:
+            return finish(False, "failed", f"ModuleSystem check failed:\n{(ms.stdout + ms.stderr)[-1000:]}")
+
+        # 7. AbbrevSizes check on touched modules
+        ab = run(
+            ["lake", "env", "lean", "--run", str(root / "scripts" / "lean" / "AbbrevSizes.lean"), "--min", str(abbrev_fail), *touched_mods],
+            cwd=wt,
+        )
+        if ab.returncode == 0 and ab.stdout.strip():
+            return finish(False, "failed", f"oversized abbrev type synonym (>={abbrev_fail} nodes):\n{ab.stdout[:800]}")
+
+        # 8. Signature check against base_sha (the commit this agent started from!)
+        base_sig_path = root / ".formalizer" / "base" / f"sigs-{base_sha}.txt"
+        new_sig = run(
+            ["lake", "env", "lean", "--run", str(root / "scripts" / "lean" / "Signatures.lean"), "--all", *touched_mods],
+            cwd=wt,
+        )
+        if new_sig.returncode != 0:
+            return finish(False, "failed", f"Signatures.lean failed:\n{new_sig.stderr[-1000:]}")
+
+        # Always reject `sorry` inside a definition or statement
+        bad_defs = [l.split()[1] for l in new_sig.stdout.splitlines() if l.endswith(" SORRY")]
+        if bad_defs:
+            return finish(False, "failed", f"sorry inside definition or statement: {', '.join(bad_defs)}")
+
+        if base_sig_path.is_file() and not task["restate"]:
+            # Restrict base signature comparison to declarations owned by touched modules
+            base_map = {}
+            for line in base_sig_path.read_text(encoding="utf-8").splitlines():
+                parts = line.split()
+                if len(parts) >= 3 and not parts[1].startswith("_private."):
+                    base_map[parts[1]] = line.strip()
+            new_map = {}
+            for line in new_sig.stdout.splitlines():
+                parts = line.split()
+                if len(parts) >= 3 and not parts[1].startswith("_private."):
+                    new_map[parts[1]] = line.strip()
+            changed = sorted(n for n in new_map if n in base_map and base_map[n] != new_map[n])
+            if changed:
+                return finish(False, "failed", f"statement or definition changed: {', '.join(changed)}")
+
+    # 9. Commit cleanly to local branch `task/<id>`
+    pr_md = wt / ".agent" / "PR.md"
+    if pr_md.is_file() and pr_md.read_text(encoding="utf-8").strip():
+        lines = pr_md.read_text(encoding="utf-8").splitlines()
+        title = re.sub(r"^#+\s*", "", lines[0]).strip() or f"{task['role']} task {task_id}"
+        body = "\n".join(lines[1:]).strip()
+    else:
+        title = f"{task['role']}: {task['target_file'] or f'task {task_id}'}"
+        body = ""
+    # Strip `#123` refs when wall=true
+    if cfg.get("project", {}).get("wall"):
+        title = re.sub(r"\s*\(#[0-9]+\)", "", title)
+        title = re.sub(r"#([0-9]+)", r"\1", title)
+    msg = title + (f"\n\n{body}" if body else "")
+    git(wt, "-c", "user.name=formal-referee", "-c", "user.email=formal-referee@local", "commit", "-q", "-m", msg)
+    return finish(True, "ready", f"ready on branch {task['branch'] or f'task/{task_id}'}")
+
+
+def execute_task(
+    root: Path,
+    task_id: int,
+    provider_override: str = "",
+    model_override: str = "",
+    effort_override: str = "",
+    mode: str = "all",
+    dry_run: bool = False,
+    build_seed: bool = True,
+) -> int:
+    conn = db.connect(root)
+    try:
+        row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if row is None:
+            print(f"error: task {task_id} not found", file=sys.stderr)
+            return 2
+        task = dict(row)
+    finally:
+        conn.close()
+
+    if dry_run:
+        print(render_prompt(root, task))
+        return 0
+
+    if mode == "handin":
+        ok, msg = handin_worktree(root, task_id)
+        print(msg)
+        return 0 if ok else 1
+
+    cfg = project_cfg(root)
+    wall = bool(cfg.get("project", {}).get("wall", False))
+    spec, prov_cfg = load_role_config(root, task["role"], provider_override, model_override, effort_override)
+    worker_id = f"{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:6]}"
+
+    if mode != "resume":
+        conn = db.connect(root)
+        try:
+            allow_shared = bool(task["helper_prefix"])
+            if not db.claim_task(conn, task_id, worker_id, lease_seconds=max(spec.timeout_minutes * 60, 3600), allow_shared_file=allow_shared):
+                print(f"task {task_id} could not be claimed (already claimed or file busy)", file=sys.stderr)
+                return 1
+            task = dict(conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone())
+        finally:
+            conn.close()
+        wt, _ = setup_worktree(root, task, worker_id, build_seed=build_seed)
+        if mode == "setup":
+            print(f"Worktree ready: {wt}\nPrompt: {wt}/.agent/PROMPT.md\nHand in: scripts/local/runner.py {task_id} --handin")
+            return 0
+    else:
+        wt = worktree_root(root) / f"{task['role']}-{task['id']}"
+        if not wt.is_dir():
+            print(f"no worktree to resume at {wt}", file=sys.stderr)
+            return 1
+
+    adapter = get_adapter(spec.provider, prov_cfg)
+    max_slots = int(os.environ.get("FR_MAX_SLOTS", "16"))
+    _slot_num, slot_fh = acquire_machine_slot(max_slots)
+
+    stop_hb = threading.Event()
+    def hb_loop() -> None:
+        while not stop_hb.wait(60):
+            hb_path = wt / ".agent" / "heartbeat.json"
+            hb_path.write_text(json.dumps({"ts": db.utc_now(), "task_id": task_id, "worker_id": worker_id}) + "\n", encoding="utf-8")
+            c = db.connect(root)
+            try:
+                db.heartbeat_task(c, task_id, worker_id)
+            finally:
+                c.close()
+
+    hb_thread = threading.Thread(target=hb_loop, daemon=True)
+    hb_thread.start()
+
+    run_id = f"run-{task_id}-{uuid.uuid4().hex[:8]}"
+    started = time.time()
+    started_iso = db.utc_now()
+    log_path = wt / ".agent" / "log.txt"
+    prompt_text = (wt / ".agent" / "PROMPT.md").read_text(encoding="utf-8")
+    exit_code = 0
+    try:
+        continue_flag = mode == "resume"
+        for attempt in range(4):
+            prompt = (
+                "Your previous session was paused by a provider usage window. Read .agent/PROMPT.md, "
+                "check what already builds, and continue cleanly from where you stopped."
+                if continue_flag
+                else prompt_text
+            )
+            cmd, env = adapter.build_command(
+                prompt_text=prompt,
+                worktree=wt,
+                main_dir=root,
+                model=spec.model,
+                effort=spec.effort,
+                role=task["role"],
+                wall=wall,
+                continue_session=continue_flag,
+            )
+            scope_cmd = [
+                str(root / "scripts" / "runtime" / "scope_exec.sh"),
+                "--unit", f"fr-task-{task_id}-{attempt}",
+                "--timeout", str(max(spec.timeout_minutes * 60, 600)),
+                "--", *cmd,
+            ]
+            with log_path.open("a", encoding="utf-8") as lf:
+                proc = subprocess.run(scope_cmd, cwd=wt, env=env, stdin=subprocess.DEVNULL, stdout=lf, stderr=subprocess.STDOUT)
+            exit_code = proc.returncode
+            wait_s = adapter.detect_quota_wait_seconds(log_path)
+            if wait_s is not None and adapter.supports_resume and attempt < 3:
+                print(f"task {task_id}: provider quota window reached; sleeping {wait_s}s before resume")
+                time.sleep(wait_s)
+                continue_flag = True
+                continue
+            break
+    finally:
+        stop_hb.set()
+        hb_thread.join(timeout=2)
+        slot_fh.close()
+
+    ok, msg = handin_worktree(root, task_id)
+    duration = round(time.time() - started, 2)
+    usage = adapter.parse_usage(root / ".agent" / "logs" / f"{task['role']}-{task_id}" / "log.txt", wt)
+    outcome = "ready" if ok else "failed"
+    conn = db.connect(root)
+    try:
+        conn.execute(
+            """
+            INSERT INTO runs(run_id, task_id, role, provider, model, effort, started_at, ended_at,
+                             duration_s, exit_code, tokens_in, tokens_out, outcome, log_dir)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                run_id, task_id, task["role"], spec.provider, spec.model, spec.effort,
+                started_iso, db.utc_now(), duration, exit_code, usage.get("tokens_in"),
+                usage.get("tokens_out"), outcome, str(root / ".agent" / "logs" / f"{task['role']}-{task_id}"),
+            ),
+        )
+    finally:
+        conn.close()
+    append_event(root, "runs", {
+        "run_id": run_id, "task_id": task_id, "role": task["role"], "provider": spec.provider,
+        "model": spec.model, "effort": spec.effort, "duration_s": duration,
+        "exit_code": exit_code, "outcome": outcome, **usage,
+    })
+    print(f"task {task_id}: {msg}")
+    return 0 if ok else 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description="Run one local formal-referee task.")
+    p.add_argument("target", help="Task ID or 'next'.")
+    p.add_argument("--root", default=".")
+    p.add_argument("--role", default="")
+    p.add_argument("--provider", default="")
+    p.add_argument("--model", default="")
+    p.add_argument("--effort", default="")
+    p.add_argument("--setup", action="store_true")
+    p.add_argument("--handin", action="store_true")
+    p.add_argument("--resume", action="store_true")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--no-build-seed", action="store_true")
+    args = p.parse_args(argv)
+
+    root = Path(args.root).resolve()
+    if args.target == "next":
+        task = scheduler.pick_next_task(root, role=args.role)
+        if task is None:
+            print("no pending task available", file=sys.stderr)
+            return 1
+        tid = int(task["id"])
+    else:
+        tid = int(args.target)
+
+    mode = "all"
+    if args.setup:
+        mode = "setup"
+    elif args.handin:
+        mode = "handin"
+    elif args.resume:
+        mode = "resume"
+
+    return execute_task(
+        root,
+        tid,
+        provider_override=args.provider,
+        model_override=args.model,
+        effort_override=args.effort,
+        mode=mode,
+        dry_run=args.dry_run,
+        build_seed=not args.no_build_seed,
+    )
+
+
+if __name__ == "__main__":
+    sys.exit(main())

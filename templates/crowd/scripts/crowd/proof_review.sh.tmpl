@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Print reasons a human/integrator should read a proof PR. Empty output = plain proof text.
+# Uses LC_ALL=C so `sort -u` and `comm` never disagree on Unicode identifiers.
+#
+#   scripts/crowd/proof_review.sh <base_sha> <head_sha>
+set -euo pipefail
+export LC_ALL=C
+LIB="{{LIB}}"
+base=$1
+sha=$2
+diff=$(git diff "$base...$sha")
+added=$(grep -E '^\+[^+]' <<<"$diff" || true)
+newfiles=$(git diff --diff-filter=A --name-only "$base...$sha")
+
+eyes='^\+[[:space:]]*(#|@\[|open Lean|attribute|macro|syntax|notation|elab|initialize|unsafe|instance|def |abbrev |structure|class |inductive|axiom|opaque|noncomputable)|run_|by_elab|simproc|Lean\.|Elab|Meta\.|IO\.|extern|implemented_by|native'
+eyes="$eyes"'|^\+[[:space:]]*((private|protected|local|scoped|public|noncomputable|nonrec)[[:space:]]+)+(def|abbrev|instance|structure|class|inductive|notation|macro|syntax|elab|infix|infixl|infixr|prefix|postfix)\b|\b(variable|universe|admit|initialize|macro|macro_rules|syntax|elab|elab_rules|notation|axiom|opaque|unsafe|mutual|export|namespace|set_option)\b'
+routine="^\+[[:space:]]*(public )?import (Mathlib|${LIB})\.[A-Za-z0-9_.]+[[:space:]]*$"
+decl='[[:space:]]*(@\[[^]]*\][[:space:]]*)*((public|protected|noncomputable|nonrec|scoped|local)[[:space:]]+)*(theorem|lemma|def|abbrev|instance|structure|class|inductive)[[:space:]]+'
+
+declared() {
+  grep -E "^[$1]$decl" | sed -E "s/^[$1]$decl//; s/[[:space:]:({[].*//" | sort -u
+}
+
+why=""
+grep -qw sorry <<<"$added" && why="adds a sorry"
+[ -z "$newfiles" ] || why="${why:+$why, }new file"
+rest=$(grep -vE "$routine" <<<"$added" || true)
+grep -qE "$eyes|^\+[[:space:]]*(import|set_option) " <<<"$rest" && why="${why:+$why, }not plain proof text"
+grep -qE '^\+.*Paper:' <<<"$added" && why="${why:+$why, }cites the paper"
+
+lib=$(git diff "$base...$sha" -- "$LIB" ":(exclude)$LIB/ForMathlib") || exit 1
+newdecl=$(comm -23 <(declared + <<<"$lib") <(declared - <<<"$lib") | paste -sd' ')
+[ -z "$newdecl" ] || why="${why:+$why, }new public declaration: $newdecl"
+printf '%s\n' "$why"

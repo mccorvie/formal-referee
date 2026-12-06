@@ -1,0 +1,20 @@
+formal-referee
+Copyright (c) 2026 Ryan McCorvie and contributors.
+
+This product includes software and design patterns adapted from:
+
+1. mccorvie/riemann-masullo (Apache-2.0)
+   https://github.com/mccorvie/riemann-masullo
+   Statement-hash verification, plain-proof lexing, AbbrevSizes, CheckImportAll,
+   role prompts, and CI verdict machinery.
+
+2. TauCetiProject (Apache-2.0)
+   - TauCeti (https://github.com/TauCetiProject/TauCeti):
+     ModuleSystem.lean (.olean isModule audit), memoized Axioms.lean traversal,
+     and the atomic git-ref coordination contract (COORDINATION.md).
+   - TauCetiWorker (https://github.com/TauCetiProject/TauCetiWorker):
+     Lean compiler pressure-gate concept (tauceti-lean), Lake guard wrapper
+     (lake-guard.py), and atomic git-ref lease script (claim.sh).
+   - TauCetiReview (https://github.com/TauCetiProject/TauCetiReview):
+     Adversarial review protocol, one-time verdict markers, unexercised-predicate
+     check, and fast-build proof hygiene guidelines.

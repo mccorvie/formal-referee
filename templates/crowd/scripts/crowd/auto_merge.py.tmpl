@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""Squash-merge crowdsourced PRs whose `PR check` verdict is `merge`, after re-verifying from GitHub API.
+
+Security & correctness invariants:
+  1. Never checks out, builds, or runs anything from a PR (runs with `contents: write`).
+  2. Re-fetches changed file blobs via GitHub API and re-runs `plain_proof.py`, `lint.sh`,
+     `coercion_scan.py`, and `gap_tripwire` directly from `main`.
+  3. Enforces strict staleness: rejects merge (and re-dispatches check) if `main` touched any
+     of the PR's files, ANY build/infra file, OR any statement/definition/import line since
+     `base_sha` (tip-rebuild barrier).
+  4. Honors `AUTOMERGE_ENABLED` dry-run switch and `integrator` hold label.
+
+    python3 scripts/crowd/auto_merge.py [--dry-run]
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import zipfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+TOOLS = HERE.parent.parent
+sys.path.insert(0, str(HERE))
+import gap_tripwire  # noqa: E402
+import plain_proof  # noqa: E402
+
+LIB = "{{LIB}}"
+HOLD_LABEL = "integrator"
+BUILD_FILES = (
+    "lakefile.toml", "lakefile.lean", "lean-toolchain", "lake-manifest.json",
+    "scripts/lint.sh", "scripts/signatures.sh", "scripts/lean/Signatures.lean",
+    "scripts/lean/ModuleSystem.lean", "scripts/lean/Axioms.lean",
+)
+BUILD_DIRS = ("scripts/crowd/", ".github/workflows/", f"{LIB}/External/")
+STATEMENT_OR_IMPORT_LINE = re.compile(
+    r"^[+-][ \t]*(?:(?:public|private|protected|noncomputable|nonrec|meta)[ \t]+)*"
+    r"(?:import|def|abbrev|structure|class|inductive|instance|axiom|opaque|notation|variable)\b"
+)
+
+
+def matters_to_everyone(path: str) -> bool:
+    return path in BUILD_FILES or any(path.startswith(d) for d in BUILD_DIRS)
+
+
+def main_invalidates_pr(changed_on_main: list[tuple[str, str]], pr_files: set[str]) -> str | None:
+    """Given `[(path, patch_text), ...]` changed on `main` since `verdict.base_sha`, return a
+    staleness reason if the PR's verdict can no longer be trusted, else None."""
+    for path, patch in changed_on_main:
+        if matters_to_everyone(path):
+            return f"main modified build/infra file `{path}`"
+        if path in pr_files:
+            return f"main modified overlapping file `{path}`"
+        if path.startswith(f"{LIB}/") and path.endswith(".lean"):
+            for line in (patch or "").splitlines():
+                if STATEMENT_OR_IMPORT_LINE.match(line):
+                    return f"main modified a definition/import in `{path}` (tip-rebuild barrier)"
+    return None
+
+
+def gh_json(args: list[str]) -> dict | list:
+    r = subprocess.run(["gh", *args], capture_output=True, text=True, check=True)
+    return json.loads(r.stdout)
+
+
+def read_verdict_artifact(repo: str, artifact_id: int) -> dict | None:
+    r = subprocess.run(["gh", "api", f"repos/{repo}/actions/artifacts/{artifact_id}/zip"], capture_output=True)
+    if r.returncode != 0 or len(r.stdout) > 256 * 1024:
+        return None
+    with zipfile.ZipFile(io.BytesIO(r.stdout)) as zf:
+        if "verdict.json" not in zf.namelist():
+            return None
+        raw = zf.read("verdict.json")
+        if len(raw) > 64 * 1024:
+            return None
+        return json.loads(raw.decode("utf-8"))
+
+
+def fetch_blob(repo: str, sha: str) -> bytes:
+    obj = gh_json(["api", f"repos/{repo}/git/blobs/{sha}"])
+    return base64.b64decode(obj["content"])
+
+
+def evaluate_pr(repo: str, pr: dict, verdict: dict, dry_run: bool) -> tuple[bool, str]:
+    num = int(pr["number"])
+    head_sha = pr["head"]["sha"]
+    base_sha = verdict.get("base_sha", "")
+    if verdict.get("verdict") != "merge" or verdict.get("head_sha") != head_sha:
+        return False, "verdict mismatch"
+    if pr.get("draft") or any(l["name"] == HOLD_LABEL for l in pr.get("labels", [])):
+        return False, "draft or held by integrator label"
+
+    # Compare PR files via GitHub API
+    pr_files_data = gh_json(["api", "--paginate", f"repos/{repo}/pulls/{num}/files?per_page=100"])
+    if not pr_files_data or len(pr_files_data) > 40:
+        return False, "empty or >40 files"
+    pr_paths = {f["filename"] for f in pr_files_data}
+    if any(not plain_proof.library_file(p) or f["status"] != "modified" for f, p in ((x, x["filename"]) for x in pr_files_data)):
+        return False, "non-library or added/deleted file"
+
+    # Check main movement since verdict base_sha
+    main_tip = gh_json(["api", f"repos/{repo}/git/ref/heads/main"])["object"]["sha"]
+    if main_tip != base_sha:
+        cmp_data = gh_json(["api", f"repos/{repo}/compare/{base_sha}...{main_tip}"])
+        changed_on_main = [(f["filename"], f.get("patch", "")) for f in cmp_data.get("files", [])]
+        stale = main_invalidates_pr(changed_on_main, pr_paths)
+        if stale:
+            return False, f"stale verdict: {stale}"
+
+    # Re-fetch old and new blobs and re-verify plain_proof + gap_tripwire + lint
+    merge_base = gh_json(["api", f"repos/{repo}/compare/{pr['base']['sha']}...{head_sha}"])["merge_base_commit"]["sha"]
+    base_tree = {e["path"]: e["sha"] for e in gh_json(["api", f"repos/{repo}/git/trees/{merge_base}?recursive=1"])["tree"] if e["type"] == "blob"}
+    head_tree = {e["path"]: e["sha"] for e in gh_json(["api", f"repos/{repo}/git/trees/{head_sha}?recursive=1"])["tree"] if e["type"] == "blob"}
+
+    pairs: list[tuple[str, bytes, bytes]] = []
+    with tempfile.TemporaryDirectory() as tmp:
+        (Path(tmp) / LIB).mkdir()
+        for path in sorted(pr_paths):
+            old_b = fetch_blob(repo, base_tree[path])
+            new_b = fetch_blob(repo, head_tree[path])
+            pairs.append((path, old_b, new_b))
+            closed_gaps = gap_tripwire.closed_gaps_between_blobs(
+                old_b.decode("utf-8", "replace"), new_b.decode("utf-8", "replace")
+            )
+            if closed_gaps:
+                return False, f"TRIPWIRE: closes recorded Gap(s) {', '.join(closed_gaps)}"
+            dst = Path(tmp) / path
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(new_b)
+        lr = subprocess.run([str(TOOLS / "scripts" / "lint.sh"), tmp], capture_output=True, text=True)
+        if lr.returncode != 0:
+            return False, "re-verified lint failed"
+
+    reasons = plain_proof.classify_change(pairs)
+    if reasons:
+        return False, "re-verified plain_proof held: " + reasons[0]
+
+    if dry_run:
+        return True, "dry-run: would squash-merge"
+
+    r = subprocess.run(
+        ["gh", "pr", "merge", str(num), "--repo", repo, "--squash", "--delete-branch", "--match-head-commit", head_sha],
+        capture_output=True, text=True,
+    )
+    if r.returncode != 0:
+        return False, f"merge failed: {r.stderr.strip()[:200]}"
+    return True, "merged"
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description="Auto-merge verified plain-proof PRs.")
+    p.add_argument("--repo", default=os.environ.get("GH_REPO", "{{REPO}}"))
+    p.add_argument("--dry-run", action="store_true")
+    args = p.parse_args(argv)
+
+    if os.environ.get("AUTOMERGE_ENABLED", "true").lower() != "true" and not args.dry_run:
+        print("auto_merge: AUTOMERGE_ENABLED is not true; running in dry-run mode")
+        args.dry_run = True
+
+    prs = gh_json(["api", "--paginate", f"repos/{args.repo}/pulls?state=open&per_page=100"])
+    runs = gh_json(["api", f"repos/{args.repo}/actions/workflows/pr_check.yml/runs?status=success&per_page=50"]).get("workflow_runs", [])
+    by_sha: dict[str, dict] = {}
+    for run in runs:
+        sha = run.get("head_sha")
+        if sha and sha not in by_sha:
+            by_sha[sha] = run
+
+    for pr in sorted(prs, key=lambda x: x["number"]):
+        sha = pr["head"]["sha"]
+        run = by_sha.get(sha)
+        if not run:
+            continue
+        arts = gh_json(["api", f"repos/{args.repo}/actions/runs/{run['id']}/artifacts"]).get("artifacts", [])
+        art = next((a for a in arts if a["name"] == "verdict-merge" and not a.get("expired")), None)
+        if not art:
+            continue
+        verdict = read_verdict_artifact(args.repo, int(art["id"]))
+        if not verdict:
+            continue
+        ok, msg = evaluate_pr(args.repo, pr, verdict, dry_run=args.dry_run)
+        print(f"PR #{pr['number']}: {'OK' if ok else 'SKIP'} ({msg})")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

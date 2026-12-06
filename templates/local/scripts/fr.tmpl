@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# Unified operator CLI for local formal-referee projects ({{LIB}}).
+#
+#   scripts/fr status                          show phase, theorem counts (proved & outright), tasks
+#   scripts/fr sync [--no-build]               sync Lean declarations into SQLite
+#   scripts/fr plan [--chunk N] [--file F]     plan bottom-up cluster sweep tasks
+#   scripts/fr sweep <file> [--chunk N]        plan & run a cluster sweep on one file
+#   scripts/fr run <id|next> [runner opts...]  run a task (supports --setup / --handin / --resume)
+#   scripts/fr review <id> --pages A-B         cross-model adversarial statement review / refutation
+#   scripts/fr integrate [--apply]             batch-merge ready branches, build once, fix, check, land
+#   scripts/fr phase [digest|flood|tail|edition] show or switch active operational phase
+#   scripts/fr progress [--no-build]           rebuild static HTML progress map
+#   scripts/fr errata [--apply|--check]        render ERRATA.md with Lean-computed statuses
+#   scripts/fr doctor                          check Lean, PDF, bwrap/AppArmor, and AI CLI dependencies
+#   scripts/fr wall-test [--codex|--agy]       verify offline/filesystem sandbox wall
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+cmd=${1:-status}
+[ $# -gt 0 ] && shift
+
+case "$cmd" in
+  status)    exec python3 "$root/scripts/local/db.py" --root "$root" status ;;
+  sync)      exec python3 "$root/scripts/local/sync.py" --root "$root" "$@" ;;
+  plan)      exec python3 "$root/scripts/local/scheduler.py" --root "$root" plan-clusters "$@" ;;
+  next)      exec python3 "$root/scripts/local/scheduler.py" --root "$root" next "$@" ;;
+  run)       exec python3 "$root/scripts/local/runner.py" --root "$root" "$@" ;;
+  review)    exec python3 "$root/scripts/local/review.py" --root "$root" "$@" ;;
+  integrate) exec python3 "$root/scripts/local/integrate.py" --root "$root" "$@" ;;
+  progress)  exec python3 "$root/scripts/progress/build.py" --root "$root" "$@" ;;
+  errata)    exec python3 "$root/scripts/errata_render.py" --root "$root" "$@" ;;
+  doctor)    exec python3 "$root/scripts/doctor.py" --root "$root" "$@" ;;
+  wall-test) exec bash "$root/scripts/local/wall_test.sh" "$@" ;;
+  sweep)
+    file=${1:?usage: scripts/fr sweep <file> [--chunk N] [runner opts...]}; shift
+    chunk_args=()
+    if [ "${1:-}" = --chunk ]; then chunk_args=(--chunk "$2"); shift 2; fi
+    out=$(python3 "$root/scripts/local/scheduler.py" --root "$root" plan-clusters --file "$file" "${chunk_args[@]}")
+    echo "$out"
+    tid=$(python3 - "$out" <<'PY'
+import re, sys
+m = re.search(r"\[(\d+)", sys.argv[1])
+print(m.group(1) if m else "")
+PY
+)
+    [ -n "$tid" ] || { echo "no open proofs to sweep in $file" >&2; exit 1; }
+    exec python3 "$root/scripts/local/runner.py" --root "$root" "$tid" "$@"
+    ;;
+  phase)
+    if [ $# -eq 0 ]; then
+      grep -E '^active_phase' "$root/config/phases.toml"
+    else
+      new_phase=$1
+      case "$new_phase" in digest|flood|tail|edition) ;; *) echo "invalid phase: $new_phase" >&2; exit 2 ;; esac
+      python3 - "$root" "$new_phase" <<'PY'
+import re, sys
+from pathlib import Path
+root, phase = Path(sys.argv[1]), sys.argv[2]
+p = root / "config" / "phases.toml"
+text = re.sub(r'^active_phase\s*=\s*"[^"]*"', f'active_phase = "{phase}"', p.read_text(encoding="utf-8"), flags=re.M)
+p.write_text(text, encoding="utf-8")
+sys.path.insert(0, str(root / "scripts" / "local"))
+import db
+conn = db.connect(root)
+try:
+    db.set_meta(conn, "active_phase", phase)
+finally:
+    conn.close()
+print(f"active_phase -> {phase}")
+PY
+    fi
+    ;;
+  -h|--help|help)
+    sed -n '2,16p' "$0"
+    ;;
+  *)
+    echo "fr: unknown command '$cmd' (run 'scripts/fr --help')" >&2
+    exit 2
+    ;;
+esac
