@@ -9,8 +9,8 @@ In prior formalizations, 20–35% of initial "paper error" claims were actually 
 1. **Read the page image yourself** (`pages/p-<n>.png`, plus TeX source if provided) — never trust the reporter's quote or plain-text extraction. Check surrounding pages and section openings for standing hypotheses (*"throughout"*, `Situation`, `Notation`, hypotheses in the preceding sentence).
 2. **Audit the counterexample:**
    - Recompute every arithmetic/algebraic step from scratch.
-   - Check whether the counterexample satisfies **every** printed and standing hypothesis (bounds, regularity, non-degeneracy, topology, normalization).
-   - If a Lean refutation (`Printed.<name>_false`) was provided, verify whether the proof genuinely refutes the paper's meaning or exploits a boundary case, coercion, junk value, or mis-formalized notation.
+   - Check whether the counterexample satisfies **every** printed, standing, and implicit domain/regularity/normalization qualifier from the prose (bounds, integrability `IntegrableOn`, `∫ = 1`, non-degeneracy, topology).
+   - If a Lean refutation (`Printed.<name>_false`) was provided, verify whether the proof genuinely refutes the paper's meaning or exploits a vacuous input (`[]`, `∅`, `0`), boundary case, coercion, Mathlib totalization (`/ 0`, `ℕ` subtraction, `Real.log`, `∫`, `tsum`, `deriv`, `natDegree`, `finrank`), or mis-formalized notation.
 3. **Check whether the fault is ours, not the manuscript's:** Did our Lean statement drop a hypothesis, flip a sign, pick a default topology, or misread a symbol?
 
 ## Output (`REFUTATION.md`)

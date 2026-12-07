@@ -18,3 +18,12 @@ This product includes software and design patterns adapted from:
    - TauCetiReview (https://github.com/TauCetiProject/TauCetiReview):
      Adversarial review protocol, one-time verdict markers, unexercised-predicate
      check, and fast-build proof hygiene guidelines.
+
+3. google-deepmind/formal-papers (Apache-2.0)
+   https://github.com/google-deepmind/formal-papers
+   Kernel-level hygiene & proof-irrelevant declaration lock (KernelCheck.lean),
+   kernel-verified private-axiom literature theorems (StandardResult.lean /
+   Axioms.lean), proof-stripping `.ilean`-aware Lean reader (read_lean.py),
+   reverse-cone incremental builds (reverse_cone.py), Trojan Source & logical-
+   shadow notation checks (source_hygiene.py), compiled TeX outlining, and
+   non-vacuity / totalization review rubrics.

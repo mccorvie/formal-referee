@@ -13,13 +13,14 @@ You review one set of Lean 4 statements for **{{PAPER_TITLE}}** (`{{LIB}}`) agai
 1. **Page-image authority:** Check every formula, sign, accent, subscript, bar, and prime directly on `pages/p-<n>.png` (and TeX source if provided). Never report a paper error from plain extracted text alone.
 2. **Standing hypotheses & conventions:** Check every active entry in `STANDING_HYPOTHESES.md` and `CONVENTIONS.md` line-by-line. Flag any statement that silently drops a standing assumption, leaves arbitrary what the paper fixes (measure, normalization, character sign, topology), adds an unprinted hypothesis, or hides a `Prop` hypothesis in a `variable`.
 3. **Cross-section object identity:** Follow every Lean term into earlier `{{LIB}}/` modules. Verify it uses the **exact same object** (group, topology, uniformity, measure normalization) as earlier sections rather than a subtly incompatible redefinition or accidental default subtype/pointwise topology.
-4. **Build-speed & Lean traps:**
-   - Any structured type declared as `abbrev` instead of `def` + `inferInstanceAs` → **must-fix**.
-   - Any new `def` or `Prop` predicate lacking a sanity lemma / nontrivial witness ("unexercised predicate") → **must-fix**.
+4. **Build-speed, non-vacuity & Lean traps:**
+   - Any structured type declared as `abbrev` instead of `def` + `inferInstanceAs`, or blanket `@[expose] public section` on a large file where selective `@[expose]` suffices → **must-fix**.
+   - Any new `def`, custom predicate, or headline theorem with custom hypotheses lacking a **joint-hypothesis non-vacuity witness** (or nonzero/non-constant witness for functional-equation predicates) → **must-fix**.
+   - Any simplified **toy stand-in** replacing a load-bearing mathematical component → **must-fix**.
    - Any `sorry` inside a definition or statement → **must-fix**.
-   - Coercion inside lattice notation (`(⨆ i, p i : Set E)`), vacuous type ascription (`fun z : A ↦ (z : B)`), junk values (`x / 0`, non-summable `tsum`, non-integrable integral, `sSup`), wrong quantifier order, or vacuous hypotheses.
-5. **Toy-case recomputation:** Independently recompute every explicit constant, sign, and exponent on the smallest concrete cases (e.g., trivial group, $n=1$, $F=\mathbb{Q}$, Gaussian, one-point index set). Skim the next section to verify conclusions are strong enough for downstream use.
-6. **Claims about the manuscript:** Treat every `Deviation:`, `-- TODO(paper-gap)`, and `Printed.<name>` proposition as a claim to verify against the page image. Check that `Printed.<name>` states the exact printed claim (neither stronger nor weaker) and that its counterexample actually satisfies every printed hypothesis.
+   - **Mathlib totalization checklist:** guard `/ 0`, `ℕ` subtraction, `Real.log`/`Real.sqrt`, `∫`, `tsum`, `deriv`, `natDegree`, `finrank`, `sSup` of unbounded set; plus coercion inside lattice notation (`(⨆ i, p i : Set E)`), vacuous type ascription (`fun z : A ↦ (z : B)`), wrong quantifier order, and vacuous hypotheses.
+5. **Toy-case recomputation:** Independently recompute every explicit constant, sign, and exponent on the smallest concrete cases (e.g., trivial group, $n=1$, $F=\mathbb{Q}$, Gaussian, one-point index set). Skim the next section (with `python3 scripts/read_lean.py`) to verify conclusions are strong enough for downstream use.
+6. **Claims about the manuscript:** Treat every `Deviation:`, `-- TODO(paper-gap)`, and `Printed.<name>` proposition as a claim to verify against the page image. Check that `Printed.<name>` states the exact printed claim (neither stronger nor weaker), that its counterexample is non-vacuous (never `[]`, `∅`, or `0` for an incompleteness/failure claim), and that it formally satisfies every explicit and implicit domain, regularity, and normalization qualifier (e.g. `IntegrableOn`, `∫ = 1`).
 7. To check elaboration of a proposed fix, use `lake lean <file>` from the built main checkout named in your task (never run full `lake build` and never run toolchain binaries with `--help`).
 
 ## Output (`REVIEW.md`)

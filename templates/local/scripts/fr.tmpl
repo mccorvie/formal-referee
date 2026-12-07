@@ -11,6 +11,8 @@
 #   scripts/fr phase [digest|flood|tail|edition] show or switch active operational phase
 #   scripts/fr progress [--no-build]           rebuild static HTML progress map
 #   scripts/fr errata [--apply|--check]        render ERRATA.md with Lean-computed statuses
+#   scripts/fr read <FileOrMod[:A-B]>...       read Lean files with proof bodies folded (token saver)
+#   scripts/fr cone [--diff-base main] [--execute] compute/build exact reverse import cone
 #   scripts/fr doctor                          check Lean, PDF, bwrap/AppArmor, and AI CLI dependencies
 #   scripts/fr wall-test [--codex|--agy]       verify offline/filesystem sandbox wall
 set -euo pipefail
@@ -28,6 +30,8 @@ case "$cmd" in
   integrate) exec python3 "$root/scripts/local/integrate.py" --root "$root" "$@" ;;
   progress)  exec python3 "$root/scripts/progress/build.py" --root "$root" "$@" ;;
   errata)    exec python3 "$root/scripts/errata_render.py" --root "$root" "$@" ;;
+  read)      exec python3 "$root/scripts/read_lean.py" --root "$root" "$@" ;;
+  cone)      exec python3 "$root/scripts/reverse_cone.py" --root "$root" "$@" ;;
   doctor)    exec python3 "$root/scripts/doctor.py" --root "$root" "$@" ;;
   wall-test) exec bash "$root/scripts/local/wall_test.sh" "$@" ;;
   sweep)
@@ -70,7 +74,7 @@ PY
     fi
     ;;
   -h|--help|help)
-    sed -n '2,16p' "$0"
+    sed -n '2,18p' "$0"
     ;;
   *)
     echo "fr: unknown command '$cmd' (run 'scripts/fr --help')" >&2

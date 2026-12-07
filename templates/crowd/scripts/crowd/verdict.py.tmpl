@@ -174,7 +174,7 @@ class Check:
         if not base.is_dir():
             return []
         for p in sorted(base.rglob("*.lean")):
-            if "External" in p.parts:
+            if "External" in p.parts or "Meta" in p.parts:
                 continue
             found.append(".".join(p.relative_to(self.work).with_suffix("").parts))
         return found
@@ -317,6 +317,13 @@ def decide(check: Check, supplied_base: str | None) -> None:
     )
     if ax_st != 0:
         raise Stop("fail", ["Axioms / duplicate-declaration audit failed"], ax_out)
+
+    kc_st, kc_out = check.lake(
+        "lake", "env", "lean", "--run", str(TOOLS / "scripts" / "lean" / "KernelCheck.lean"), "--lib", LIB,
+        timeout=300, sandboxed=True,
+    )
+    if kc_st != 0:
+        raise Stop("fail", ["KernelCheck audit failed (@[csimp]/@[extern]/@[implemented_by]/unsafe/init)"], kc_out)
 
     head_dump, out = check.signatures(sandboxed=True)
     if head_dump is None:

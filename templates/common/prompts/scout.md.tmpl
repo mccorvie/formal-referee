@@ -6,9 +6,9 @@ Your report saves the next agent from redefining something Mathlib already provi
 
 ## What to Check
 
-1. **Pinned Mathlib** (`.lake/packages/mathlib/Mathlib` if present): grep for each concept or lemma the task needs. Give exact declaration names and file paths, and **verify every name by elaborating `#check` lines** in `.agent/Check.lean` via `lake lean .agent/Check.lean` (never `lake env lean`).
-2. **This library (`{{LIB}}/`)**: search for existing definitions, instances, and proved lemmas to reuse.
-3. **Licensed external Lean projects**: check `{{LIB}}/External/SURVEY.md` and any read-only reference directory named in your task. Report project, pinned commit, file, declaration name, Lean version, license (never suggest unlicensed code), and whether it is `sorry`-free. Honor every forbidden-source rule in `config/project.toml`.
+1. **Pinned Mathlib** (`.lake/packages/mathlib/Mathlib` if present): search for each concept or lemma the task needs. Inspect candidate files with `python3 scripts/read_lean.py <FileOrMod>` (which omits proof bodies while keeping exact line numbers and signatures), and **verify every name by elaborating `#check` lines** in `.agent/Check.lean` via `lake lean .agent/Check.lean` (never `lake env lean`).
+2. **This library (`{{LIB}}/`)**: search for existing definitions, instances, and proved lemmas to reuse (again using `scripts/read_lean.py` to avoid loading long proof bodies).
+3. **Licensed external Lean projects**: check `{{LIB}}/External/SURVEY.md`, any read-only reference directory named in your task, and permissively licensed Lean `v4.36.0` upstream libraries — including **Mathlib**, **TauCeti** (`TauCetiProject/TauCeti`, Apache-2.0), **cslib** (`leanprover/cslib`, Apache-2.0), and DeepMind's **PaperLib** (`google-deepmind/formal-papers`, Apache-2.0, pinned to Lean `v4.36.0`). Report project, pinned commit, file, declaration name, Lean version, license (never suggest unlicensed code), and whether it is `sorry`-free / megatheorem-free. Honor every forbidden-source rule in `config/project.toml`.
 4. **Literature** (only when the manuscript quotes a result without proof): give the exact reference (author, theorem number, page) and explicitly mark anything recalled from memory as unverified.
 
 Cite as found **only** what you actually opened and verified.

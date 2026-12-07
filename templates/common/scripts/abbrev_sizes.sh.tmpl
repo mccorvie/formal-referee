@@ -14,7 +14,7 @@ if [ $# -gt 0 ]; then
   modules="$*"
 else
   lake build "$LIB" >/dev/null
-  modules=$(find "$LIB" -name '*.lean' ! -path "$LIB/External/*" | sort | sed 's#/#.#g; s#\.lean$##')
+  modules=$(find "$LIB" -name '*.lean' ! -path "$LIB/External/*" ! -path "$LIB/Meta/*" | sort | sed 's#/#.#g; s#\.lean$##')
 fi
 [ -n "$modules" ] || exit 0
 # shellcheck disable=SC2086

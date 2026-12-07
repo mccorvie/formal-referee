@@ -35,7 +35,7 @@ def list_modules(work: Path, lib: str) -> list[str]:
         return []
     mods = []
     for f in sorted(base.rglob("*.lean")):
-        if "External" in f.parts:
+        if "External" in f.parts or "Meta" in f.parts:
             continue
         rel = f.relative_to(work).with_suffix("")
         mods.append(".".join(rel.parts))

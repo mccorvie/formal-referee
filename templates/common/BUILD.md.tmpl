@@ -27,13 +27,14 @@ file's **public `.olean` interface** changes. The public `.olean` changes when:
 It does **not** change when a complete proof, a `private` helper, or a docstring is edited.
 
 Therefore:
-1. **Opt every file into `module`** (`ModuleSystem.lean` enforces this on `.olean`s).
-2. **Never use `import all`** (`CheckImportAll.lean` refuses it).
+1. **Opt every file into `module`** (`ModuleSystem.lean` enforces this on `.olean`s), and use plain `public section` with selective per-declaration `@[expose]` only on definitions whose bodies downstream modules actually unfold (avoid blanket `@[expose] public section` on large modules).
+2. **Never use `import all`** (`CheckImportAll.lean` and `KernelCheck.lean` refuse it). Use plain `import` (not `public import`) for proof-only dependencies.
 3. **Put proof-only imports in `Sec<N>_Imports.lean`** (as `public import`), which only `Sec<N>.lean`
    imports privately (`import {{LIB}}.<Ch>.Sec<N>_Imports`). Adding a line there rebuilds only `Sec<N>.lean`.
-4. **Put volatile/speculative items in leaf files** (`_Printed.lean`, `_Isolated.lean`) that nothing imports.
-5. **Import the lowest file that defines what you need** and move general lemmas down to `{{LIB}}/ForMathlib/`.
-6. **Keep heavy external dependencies in a separate `[[lean_lib]]`** so ordinary PR/batch checks do not compile them.
+4. **Use reverse-cone scoped builds** (`python3 scripts/reverse_cone.py --diff-base main --execute`) when editing a definition file so you recompile only its transitive importers rather than the entire library.
+5. **Put volatile/speculative items in leaf files** (`_Printed.lean`, `_Isolated.lean`) that nothing imports.
+6. **Import the lowest file that defines what you need** and move general lemmas down to `{{LIB}}/ForMathlib/`.
+7. **Keep heavy external dependencies in a separate `[[lean_lib]]`** so ordinary PR/batch checks do not compile them.
 
 ## 3. Types, Instances, and Elaboration Limits
 

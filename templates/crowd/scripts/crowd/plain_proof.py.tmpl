@@ -27,16 +27,21 @@ ID_REST = WORD | set("'!?")
 
 DANGEROUS = re.compile(
     r"eval%|elabToSyntax%|private_decl%|by_elab|run_tac|run_cmd|run_elab|run_meta|from_lrat"
-    r"|native_decide|bv_decide|ofReduceBool|ofReduceNat|reduceBool|trustCompiler|implemented_by|extern"
-    r"|skipKernelTC|sorryAx|debug\.|#count_heartbeats|guard_min_heartbeats"
+    r"|native_decide|bv_decide|ofReduceBool|ofReduceNat|reduceBool|trustCompiler|implemented_by|extern|csimp"
+    r"|skipKernelTC|sorryAx|standardResultAx|debug\.|#count_heartbeats|guard_min_heartbeats"
     r"|(?<![A-Za-z0-9_])(?:unsafe|Lean|Elab|Meta|IO|System)(?![A-Za-z0-9_])"
 )
 UNFINISHED = re.compile(r"(?<![A-Za-z0-9_.'])(?:sorry|admit|stop)(?![A-Za-z0-9_'])")
 EYES = re.compile(
     r"^[ \t]*(#|@\[|open Lean|attribute|macro|syntax|notation|elab|initialize"
-    r"|unsafe|instance|def |abbrev |structure|class |inductive|axiom|opaque|noncomputable)"
-    r"|run_|by_elab|simproc|Lean\.|Elab|Meta\.|IO\.|extern|implemented_by|native"
+    r"|unsafe|instance|def |abbrev |structure|class |inductive|axiom|opaque|noncomputable|(?:public[ \t]+)?standard_result\b)"
+    r"|run_|by_elab|simproc|Lean\.|Elab|Meta\.|IO\.|extern|implemented_by|native|csimp"
     r"|^[ \t]*(import|set_option) "
+)
+BIDI_OR_IGNORABLE = re.compile(r"[\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u206f\ufeff]")
+LOGICAL_SHADOW = re.compile(
+    r'\b(?:notation|infixl|infixr|infix|prefix|postfix)\b[^\n]*"\s*'
+    r'(?:True|False|Eq|Ne|Not|And|Or|Iff|Exists|Prop|Type|Sort|=|≠|¬|∧|∨|↔|∀|∃)\s*"'
 )
 ROUTINE_IMPORT = re.compile(rf"[ \t]*(public )?import (Mathlib|{re.escape(LIB)})\.[A-Za-z0-9_.]+[ \t]*")
 DECLARATION = re.compile(
@@ -47,7 +52,7 @@ LIBRARY_FILE = re.compile(rf"{re.escape(LIB)}(/[A-Za-z0-9_]+)*/[A-Za-z0-9_]+\.le
 MAX_FILE_BYTES = 4 * 1024 * 1024
 
 DEFAULT_COMMANDS = {
-    "theorem", "lemma", "def", "abbrev", "structure", "class", "inductive", "instance",
+    "theorem", "lemma", "standard_result", "def", "abbrev", "structure", "class", "inductive", "instance",
     "axiom", "opaque", "example", "variable", "universe", "open", "namespace", "section",
     "end", "import", "public", "private", "protected", "nonrec", "partial", "local",
     "scoped", "noncomputable", "unsafe", "attribute", "set_option", "omit", "include",
@@ -58,7 +63,11 @@ DEFAULT_COMMANDS = {
 
 
 def library_file(path: str) -> bool:
-    return bool(LIBRARY_FILE.fullmatch(path)) and not path.startswith(f"{LIB}/External/")
+    return (
+        bool(LIBRARY_FILE.fullmatch(path))
+        and not path.startswith(f"{LIB}/External/")
+        and not path.startswith(f"{LIB}/Meta/")
+    )
 
 
 def load_keywords(path: Path | None = None) -> tuple[set[str], set[str]]:
@@ -338,6 +347,10 @@ def classify(old: bytes, new: bytes, scanner: Scanner | None = None) -> list[tup
     for text in (old_text, new_text):
         if re.search(r"[\x00-\x08\x0b-\x1f\x7f\u0085\u2028\u2029]", text):
             return [("text", "the file contains control characters")]
+        if BIDI_OR_IGNORABLE.search(text):
+            return [("text", "the file contains Trojan Source bidi or invisible Unicode characters")]
+        if LOGICAL_SHADOW.search(text):
+            return [("text", "the file defines a notation shadowing a core logical symbol")]
     old_lines, old_code, old_kinds, old_flags = scanner.analyse(old_text)
     new_lines, new_code, new_kinds, new_flags = scanner.analyse(new_text)
     reasons: list[tuple[str, str]] = []

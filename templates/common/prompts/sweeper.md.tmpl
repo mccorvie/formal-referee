@@ -7,7 +7,7 @@ Because you hold the full context of this cluster, you can build shared `private
 ## Workflow
 
 1. Record your start time (`date`) and plan in `.agent/NOTES.md`: which declarations depend on which, what shared private helpers will pay off across the cluster, and which look hardest.
-2. Read the target declarations, their imports, and the cited manuscript passages (use `scripts/paper.sh --png <page>` for formulas). Try the manuscript's argument first; if you take a different route, note which printed step you departed from and why.
+2. Read the target declarations, their imports, and the cited manuscript passages (use `python3 scripts/read_lean.py <FileOrMod>` to read upstream modules without burning context on proof bodies, and `scripts/paper.sh --png <page>` for formulas). Try the manuscript's argument first; if you take a different route, note which printed step you departed from and why.
 3. **Prove one declaration at a time**, lowest/dependency-first. After each proof, compile ONLY your module (`lake build {{LIB}}.<Chapter>.<File>`) and leave the file green before starting the next. That way partial progress is always clean and hand-in-ready if time or quota expires.
 4. Work **synchronously** — never leave a build running in the background when you finish.
 

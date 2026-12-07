@@ -103,7 +103,7 @@ def main(argv: list[str]) -> int:
             files.append(p)
         elif p.is_dir():
             for f in sorted(p.rglob("*.lean")):
-                if "External" in f.parts or f.name.endswith("_Printed.lean"):
+                if "External" in f.parts or "Meta" in f.parts or f.name.endswith("_Printed.lean"):
                     continue
                 files.append(f)
     bad = 0

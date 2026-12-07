@@ -176,9 +176,9 @@ class TestLeanE2E(unittest.TestCase):
         return tid, wt
 
     # ------------------------------------------------------------------
-    # Baseline: compile and verify ALL 8 Lean governance checkers on FixtureLib
+    # Baseline: compile and verify ALL 9 Lean governance checkers on FixtureLib
     # ------------------------------------------------------------------
-    def test_00_all_eight_lean_checkers(self) -> None:
+    def test_00_all_nine_lean_checkers(self) -> None:
         r = self.crowd_master
         mods = [
             "FixtureLib.Defs", "FixtureLib.Sec1_Imports", "FixtureLib.Sec1",
@@ -194,15 +194,19 @@ class TestLeanE2E(unittest.TestCase):
         # 4. ModuleSystem.lean
         ms = run(["lake", "env", "lean", "--run", "scripts/lean/ModuleSystem.lean", "--lib", "FixtureLib"], cwd=r, check=True)
         self.assertIn("opt into the module system", ms.stdout)
-        # 5. Axioms.lean
+        # 5. Axioms.lean (verifies kernel-backed `standard_result` separately from `sorryAx`)
         ax = run(["lake", "env", "lean", "--run", "scripts/lean/Axioms.lean", "--lib", "FixtureLib", "--allow-sorry"], cwd=r, check=True)
         self.assertIn("all within allowlist", ax.stdout)
-        # 6. Deps.lean
+        self.assertIn('standard-results-used: ["FixtureLib.sec1_standard_result"]', ax.stdout)
+        # 6. KernelCheck.lean
+        kc = run(["lake", "env", "lean", "--run", "scripts/lean/KernelCheck.lean", "--lib", "FixtureLib"], cwd=r, check=True)
+        self.assertIn("all clean", kc.stdout)
+        # 7. Deps.lean
         dp = run(["lake", "env", "lean", "--run", "scripts/lean/Deps.lean", *mods], cwd=r, check=True)
         self.assertIn('"FixtureLib.sec1_comm"', dp.stdout)
-        # 7. InstanceAudit.lean
+        # 8. InstanceAudit.lean
         run(["lake", "env", "lean", "--run", "scripts/lean/InstanceAudit.lean", *mods], cwd=r, check=True)
-        # 8. CommandKeywords.lean
+        # 9. CommandKeywords.lean
         kw = run(["lake", "env", "lean", "--run", "scripts/lean/CommandKeywords.lean", *mods], cwd=r, check=True)
         self.assertIn("command theorem", kw.stdout)
         self.assertIn("command def", kw.stdout)
@@ -674,6 +678,100 @@ class TestLeanE2E(unittest.TestCase):
         # Worker A releases; Worker B acquires
         run([claim, "release", "issue-42", "--owner", "worker-A"], cwd=crepo, check=True)
         run([claim, "acquire", "issue-42", "--owner", "worker-B", "--ttl", "3600"], cwd=crepo, check=True)
+
+    # ------------------------------------------------------------------
+    # Scenario 15: KernelCheck bypass & visibility checks, Axioms raw-axiom rejection,
+    # and Trojan Source / logical-shadow notation rejection
+    # ------------------------------------------------------------------
+    def test_15_kernel_check_standard_result_and_anti_spoofing(self) -> None:
+        # Part A: KernelCheck catches `unsafe` and raw `axiom` is caught by Axioms.lean
+        crepo = self._clone_crowd("s15_kernel")
+        sec_p = crepo / "FixtureLib" / "Sec1_Printed.lean"
+        orig = sec_p.read_text(encoding="utf-8")
+        sec_p.write_text(
+            orig.replace("end FixtureLib", "\nunsafe def badUnsafe : Nat := 0\n\nend FixtureLib"),
+            encoding="utf-8",
+        )
+        run(["lake", "build", "FixtureLib.Sec1_Printed"], cwd=crepo, check=True)
+        kc_fail = run(
+            ["lake", "env", "lean", "--run", "scripts/lean/KernelCheck.lean", "--lib", "FixtureLib", "--module", "FixtureLib.Sec1_Printed"],
+            cwd=crepo,
+        )
+        self.assertNotEqual(kc_fail.returncode, 0)
+        self.assertIn("unsafe declaration", kc_fail.stderr)
+
+        # Raw axiom rejected by Axioms.lean
+        sec_p.write_text(
+            orig.replace("end FixtureLib", "\naxiom rawBadAxiom : False\n\nend FixtureLib"),
+            encoding="utf-8",
+        )
+        run(["lake", "build", "FixtureLib.Sec1_Printed"], cwd=crepo, check=True)
+        ax_fail = run(
+            ["lake", "env", "lean", "--run", "scripts/lean/Axioms.lean", "--lib", "FixtureLib", "--allow-sorry"],
+            cwd=crepo,
+        )
+        self.assertNotEqual(ax_fail.returncode, 0)
+        self.assertIn("rawBadAxiom", ax_fail.stderr)
+
+        # Part B: KernelCheck --baseline catches visibility reduction (@[expose] dropped)
+        crepo_vis = self._clone_crowd("s15_vis")
+        defs_p = crepo_vis / "FixtureLib" / "Defs.lean"
+        base_defs = crepo_vis / ".agent" / "Defs.base.lean"
+        base_defs.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(defs_p, base_defs)
+        # Drop @[expose] on `IsBalanced` (keep WeightSum/WeightZero exposed; `structure` is already exposed in `public section`)
+        defs_src = defs_p.read_text(encoding="utf-8")
+        defs_src = defs_src.replace("@[expose] public section", "public section", 1)
+        defs_src = defs_src.replace("def WeightSum ", "@[expose] def WeightSum ", 1)
+        defs_src = defs_src.replace("def WeightZero ", "@[expose] def WeightZero ", 1)
+        defs_p.write_text(defs_src, encoding="utf-8")
+        run(["lake", "build", "FixtureLib.Defs"], cwd=crepo_vis, check=True)
+        vis_fail = run(
+            [
+                "lake", "env", "lean", "--run", "scripts/lean/KernelCheck.lean",
+                "--lib", "FixtureLib", "--baseline", "FixtureLib.Defs", str(base_defs),
+            ],
+            cwd=crepo_vis,
+        )
+        self.assertNotEqual(vis_fail.returncode, 0)
+        self.assertIn("reduced visibility", vis_fail.stderr)
+
+        # Part C: Trojan Source bidi and logical-shadow notation rejected by verdict.py
+        for tag, bad_snip in [
+            ("bidi", "-- sneaky \u202e comment\n"),
+            ("shadow", 'notation "True" => False\n'),
+        ]:
+            with self.subTest(spoof=tag):
+                cr = self._clone_crowd(f"s15_{tag}")
+                head = self._make_crowd_branch(
+                    cr, f"pr-{tag}",
+                    lambda r, sn=bad_snip: (r / "FixtureLib" / "Sec1.lean").write_text(
+                        (r / "FixtureLib" / "Sec1.lean").read_text(encoding="utf-8").replace("end FixtureLib", sn + "end FixtureLib"),
+                        encoding="utf-8",
+                    ),
+                )
+                rc, v = self._run_verdict(cr, head)
+                self.assertEqual(rc, 1, v)
+                self.assertEqual(v["verdict"], "fail", v)
+
+    # ------------------------------------------------------------------
+    # Scenario 16: Live `.ilean`-clamped read_lean.py & scoped reverse_cone.py --execute
+    # ------------------------------------------------------------------
+    def test_16_read_lean_ilean_and_reverse_cone_build(self) -> None:
+        r = self.crowd_master
+        # read_lean.py should detect compiled `.ilean` on Sec1_Printed.lean and fold its 3-line proof
+        rl = run([sys.executable, "scripts/read_lean.py", "FixtureLib/Sec1_Printed.lean"], cwd=r, check=True)
+        self.assertIn("ilean", rl.stdout)
+        self.assertIn("lines omitted:", rl.stdout)
+        self.assertIn("public theorem printed_claim_1_5_false", rl.stdout)
+
+        # reverse_cone.py --files FixtureLib/Sec1_Printed.lean --execute builds ONLY the 1-module leaf cone
+        rc = run(
+            [sys.executable, "scripts/reverse_cone.py", "--files", "FixtureLib/Sec1_Printed.lean", "--execute", "--json"],
+            cwd=r, check=True,
+        )
+        info = json.loads(rc.stdout)
+        self.assertEqual(info["cone"], ["FixtureLib.Sec1_Printed"])
 
 
 if __name__ == "__main__":

@@ -1,9 +1,10 @@
 module
 
 public import FixtureLib.Sec1_Imports
+import FixtureLib.Meta.StandardResult
 
 /-!
-Section 1: Core lemmas (two open sorrys, one recorded Gap, one Standard result, one proved).
+Section 1: Core lemmas (two open sorrys, one recorded Gap, one kernel-tracked standard_result, one proved).
 -/
 
 namespace FixtureLib
@@ -30,7 +31,6 @@ public theorem sec1_recorded_gap (n : Nat) : n = n := by
 /-- Paper: Fact 1.4, p. 5.
 Standard result: commutativity of natural number addition, standard in literature.
 -/
-public theorem sec1_standard_result (n m : Nat) : n + m = m + n := by
-  sorry
+public standard_result sec1_standard_result (n m : Nat) : n + m = m + n
 
 end FixtureLib

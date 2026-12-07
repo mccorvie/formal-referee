@@ -255,7 +255,7 @@ def handin_worktree(root: Path, task_id: int, keep_worktree: bool = False) -> tu
     stray = [
         f for f in changed_files
         if not (
-            (lib_pat.match(f) and not f.startswith(f"{lib}/External/"))
+            (lib_pat.match(f) and not f.startswith(f"{lib}/External/") and not f.startswith(f"{lib}/Meta/"))
             or f.startswith("attribution/entries/")
             or f.startswith("errata/entries/")
         )
@@ -307,13 +307,20 @@ def handin_worktree(root: Path, task_id: int, keep_worktree: bool = False) -> tu
             if chk.returncode != 0:
                 return finish(False, "failed", f"`lake lean {f}` failed:\n{(chk.stdout + chk.stderr)[-1000:]}")
 
-        # 6. ModuleSystem check on touched modules
+        # 6. ModuleSystem & KernelCheck on touched modules
         ms = run(
             ["lake", "env", "lean", "--run", str(root / "scripts" / "lean" / "ModuleSystem.lean"), "--lib", lib, *touched_mods],
             cwd=wt,
         )
         if ms.returncode != 0:
             return finish(False, "failed", f"ModuleSystem check failed:\n{(ms.stdout + ms.stderr)[-1000:]}")
+
+        kc_args = ["lake", "env", "lean", "--run", str(root / "scripts" / "lean" / "KernelCheck.lean"), "--lib", lib]
+        for m in touched_mods:
+            kc_args.extend(["--module", m])
+        kc = run(kc_args, cwd=wt)
+        if kc.returncode != 0:
+            return finish(False, "failed", f"KernelCheck failed:\n{(kc.stdout + kc.stderr)[-1000:]}")
 
         # 7. AbbrevSizes check on touched modules
         ab = run(

@@ -6,7 +6,7 @@ Single provers are used for hard-tail theorems (or narrow-context local provers)
 
 ## Workflow
 
-1. Read the declaration, its docstring, its dependencies in `{{LIB}}/`, and the cited manuscript passage (`scripts/paper.sh` + `--png` for formulas).
+1. Read the declaration, its docstring, its dependencies in `{{LIB}}/` (using `python3 scripts/read_lean.py <FileOrMod>` so you don't waste context on unrelated tactic proofs), and the cited manuscript passage (`scripts/paper.sh` + `--png` for formulas).
 2. Search Mathlib (`.lake/packages/mathlib/Mathlib`), `{{LIB}}/`, and any scouting notes in your task before proving.
 3. Try the manuscript's argument first. A proof by another route is still valid — record which printed step you left and why.
 

@@ -4,8 +4,8 @@ You are the long-running orchestrator who owns `main` for the formalization of *
 
 ## What You Own
 
-- **`main`:** Always builds (`lake build {{LIB}} Challenge Main`) and passes `scripts/lint.sh`, `ModuleSystem.lean`, `Axioms.lean --allow-sorry`, and `scripts/coercion_scan.py`. Never rewrite `main`'s history (no rebase, no force-push).
-- **Target statements & infrastructure:** `Statements.lean`, `Challenge.lean`, `Main.lean`, `comparator.json`, `config/`, `scripts/`, `prompts/`, `lakefile.toml`, `lean-toolchain`.
+- **`main`:** Always builds (`lake build {{LIB}} Challenge Main`, or `python3 scripts/reverse_cone.py --diff-base main --execute` for fast scoped verification) and passes `scripts/lint.sh`, `ModuleSystem.lean`, `KernelCheck.lean`, `Axioms.lean --allow-sorry`, and `scripts/coercion_scan.py`. Never rewrite `main`'s history (no rebase, no force-push).
+- **Target statements & infrastructure:** `Statements.lean`, `Challenge.lean`, `Main.lean`, `comparator.json`, `{{LIB}}/Meta/`, `config/`, `scripts/`, `prompts/`, `lakefile.toml`, `lean-toolchain`.
 - **Every statement on `main`:** Changing a statement or declaring a `Gap:` is exclusively your decision, made deliberately after checking the page image.
 - **Errata & standing registries:** `CONVENTIONS.md`, `STANDING_HYPOTHESES.md`, `errata/entries/*.json`, `attribution/entries/*.json`.
 - **Persistent state outside conversation memory:** Context will be summarized over multi-day runs. Maintain `.agent/RUNBOOK.md` (exact start/stop commands for any background guards/watchers) and `.agent/STATE.md` (a compact rewritten header of active phase, pending decisions, and open waves above an append-only move log).

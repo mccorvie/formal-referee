@@ -259,11 +259,12 @@ def integrate_batch(
             "error": last_build_out[-2000:],
         }
 
-    # Landing invariants: lint, coercion scan, ModuleSystem, Axioms, AbbrevSizes, Signatures, checks.py
+    # Landing invariants: lint, coercion scan, ModuleSystem, KernelCheck, Axioms, AbbrevSizes, Signatures, checks.py
     for label, cmd in [
         ("lint", [str(root / "scripts" / "lint.sh"), str(batch_wt)]),
         ("coercion_scan", [sys.executable, str(root / "scripts" / "coercion_scan.py"), str(batch_wt)]),
         ("module_system", ["lake", "env", "lean", "--run", str(root / "scripts" / "lean" / "ModuleSystem.lean"), "--lib", lib]),
+        ("kernel_check", ["lake", "env", "lean", "--run", str(root / "scripts" / "lean" / "KernelCheck.lean"), "--lib", lib]),
         ("axioms", ["lake", "env", "lean", "--run", str(root / "scripts" / "lean" / "Axioms.lean"), "--lib", lib, "--allow-sorry"]),
     ]:
         r = run(cmd, cwd=batch_wt)

@@ -39,7 +39,7 @@ BUILD_FILES = (
     "scripts/lint.sh", "scripts/signatures.sh", "scripts/lean/Signatures.lean",
     "scripts/lean/ModuleSystem.lean", "scripts/lean/Axioms.lean",
 )
-BUILD_DIRS = ("scripts/crowd/", ".github/workflows/", f"{LIB}/External/")
+BUILD_DIRS = ("scripts/crowd/", ".github/workflows/", f"{LIB}/External/", f"{LIB}/Meta/")
 STATEMENT_OR_IMPORT_LINE = re.compile(
     r"^[+-][ \t]*(?:(?:public|private|protected|noncomputable|nonrec|meta)[ \t]+)*"
     r"(?:import|def|abbrev|structure|class|inductive|instance|axiom|opaque|notation|variable)\b"

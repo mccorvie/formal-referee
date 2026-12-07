@@ -13,21 +13,23 @@ You write **definitions and statements only**; every theorem proof is `by sorry`
    - **Never put proposition-typed standing hypotheses in `variable` lines** (Lean silently drops unmentioned ones). Pass them as explicit arguments or bundle them into a named `Situation` structure argument taken by every theorem in scope.
    - List every standing hypothesis you applied in `.agent/PR.md`.
 3. **Create the module pair:**
-   - `{{LIB}}/<Chapter>/Sec<N>.lean` starting with `module` (line 1) and `@[expose] public section` where needed.
+   - `{{LIB}}/<Chapter>/Sec<N>.lean` starting with `module` (line 1) and plain `public section` (add per-declaration `@[expose]` only on definitions whose bodies downstream modules actually need to unfold; avoid blanket `@[expose] public section`).
    - `{{LIB}}/<Chapter>/Sec<N>_Imports.lean` starting with `module`, holding proof-only imports as `public import`; import it privately (`import {{LIB}}.<Chapter>.Sec<N>_Imports`) from `Sec<N>.lean`.
+   - Use `python3 scripts/read_lean.py <FileOrMod>` when inspecting upstream `{{LIB}}/` or Mathlib modules so you load definitions and signatures without burning context on proof bodies.
    - Keep files under ~1,500 lines / ~40 declarations; if the passage is larger, finish a coherent subsection and note the exact stopping item/page in `.agent/REPORT.md`.
 4. **Write faithful, fast-building definitions and statements:**
    - Follow the manuscript's order; split independent multi-part claims into separate declarations (`foo_closed`, `foo_discrete`) so one false part does not block the rest.
+   - **No toy stand-ins:** Never substitute a simplified stand-in for a load-bearing component (operator, topology, measure, geometric structure, or algebraic invariant); either formalize the genuine object or parameterize over an abstract interface with explicit load-bearing hypotheses.
    - **No `sorry` inside definitions** (not even in proof fields like submodule closure or triangle inequality — state that obligation as a theorem with `sorry` above and reference it).
    - **Types with structure use `def` + `inferInstanceAs` + characterizing lemmas (`mem_…_iff`, `…_def`, `…_apply`), NEVER `abbrev`** over large terms.
-   - **Mandatory sanity lemma / nontrivial witness** (proof `by sorry` or short witness) for every new `def` or `Prop`-valued predicate that would be false if the definition were trivial or mismatched.
+   - **Mandatory non-vacuity & sanity witnesses:** For every new `def`, custom predicate, or headline theorem taking custom predicates/structures, add an explicit **joint-hypothesis non-vacuity witness** (and a nonzero/non-constant witness for functional-equation or domain predicates so totalizations like `/ 0 = 0` cannot silently collapse the predicate to `0`).
    - Reuse Mathlib and earlier `{{LIB}}` definitions/instances. Give every `local instance` or leaf-file instance an explicit unique name (`instFooSec<N>`).
-   - Check the classic Lean traps on every statement: dropped/added hypotheses, quantifier order, junk values (`x / 0 = 0`, non-summable `tsum`, non-integrable integral, `sSup` of unbounded set), vacuous hypotheses, type-ascription collapse (`@IsHomeomorph A B _ _ id`), and coercion inside lattice notations (`((⨆ i, p i : Submodule ℂ E) : Set E)`). `#check` tricky statements and read what Lean elaborated.
+   - **Check Mathlib totalizations & Lean traps on every statement:** dropped/added hypotheses, quantifier order, totalizations (`/ 0`, `ℕ` subtraction, `Real.log`/`Real.sqrt`, `∫`, `tsum`, `deriv`, `natDegree`, `finrank`, `sSup` of unbounded set), vacuous hypotheses, type-ascription collapse (`@IsHomeomorph A B _ _ id`), and coercion inside lattice notations (`((⨆ i, p i : Submodule ℂ E) : Set E)`). `#check` tricky statements and read what Lean elaborated.
    - **Forward references:** If an item is cited earlier than its proof appears in the paper, add `Forward proof: <Module>` to its docstring so provers do not invert the paper's deduction order.
 5. **Docstrings on every paper declaration:**
    - Start with `Paper: <Item>, p. <page>.` followed by a plain-English description of what the Lean states.
    - Mark any difference from print with `Deviation:`.
-   - Mark quoted literature theorems with `Standard result: <citation, item, page>.`
+   - Mark quoted literature theorems with `Standard result: <citation, item, page>.` — when approved by the integrator, declare via `import {{LIB}}.Meta.StandardResult` + `public standard_result <name> <sig>` so `#print axioms` and `Axioms.lean` track literature dependencies separately from `sorryAx`.
 6. **When the manuscript is unclear or false:**
    - **Do not fill gaps from your own judgment.** Leave `-- TODO(paper-gap): <exact issue>` and report it in `.agent/REPORT.md` with item, page, and evidence.
    - For items awaiting a later section, leave `-- TODO(later): needs §<section>`.
