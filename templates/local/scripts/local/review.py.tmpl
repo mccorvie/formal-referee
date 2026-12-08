@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """Launch a cross-model adversarial statement reviewer or paper-error refuter on a local branch.
 
+Supports PDF page images (`--pages A-B`), TeX-only line excerpts (`--tex-lines A-B`), or both.
 Uses a cryptographic one-time random verdict marker (from TauCetiReview) so untrusted text
 in a manuscript or PR cannot forge a verdict.
 
-    python3 scripts/local/review.py <task_id> --pages A-B [--role reviewer|refuter]
-        [--provider P] [--model M] [--effort E]
+    python3 scripts/local/review.py <task_id> (--pages A-B | --tex-lines A-B)
+        [--role reviewer|refuter] [--provider P] [--model M] [--effort E] [--dry-run]
 """
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import secrets
 import shutil
 import subprocess
@@ -42,16 +44,51 @@ def parse_marked_verdict(text: str, marker: str) -> dict | None:
         return None
 
 
+def parse_range(spec: str) -> tuple[int, int]:
+    first_s, sep, last_s = spec.strip().partition("-")
+    if not first_s.isdigit() or (sep and not last_s.isdigit()):
+        raise ValueError(f"invalid line/page range {spec!r} (expected N or A-B)")
+    a = int(first_s)
+    b = int(last_s) if sep else a
+    if a < 1 or b < a:
+        raise ValueError(f"invalid range {spec!r} (must satisfy 1 <= A <= B)")
+    return a, b
+
+
+def extract_tex_lines(root: Path, cfg: dict, line_range: str, out_path: Path) -> tuple[int, int]:
+    raw_tex = str((cfg.get("source") or {}).get("tex_path") or "").strip()
+    if not raw_tex:
+        raise ValueError("`--tex-lines` requires `source.tex_path` to be set in config/project.toml")
+    expanded = Path(os.path.expanduser(raw_tex))
+    tex_file = expanded.resolve() if expanded.is_absolute() else (root / expanded).resolve()
+    if not tex_file.is_file():
+        raise FileNotFoundError(f"configured source.tex_path not found: {tex_file}")
+    a, b = parse_range(line_range)
+    lines = tex_file.read_text(encoding="utf-8", errors="replace").splitlines()
+    if a > len(lines):
+        raise ValueError(f"--tex-lines {a}-{b} starts past end of {tex_file.name} ({len(lines)} lines)")
+    b_clamped = min(b, len(lines))
+    excerpt = lines[a - 1 : b_clamped]
+    header = f"% Extracted from {raw_tex} (lines {a}-{b_clamped}, 1-indexed)\n"
+    out_path.write_text(header + "\n".join(excerpt) + "\n", encoding="utf-8")
+    return a, b_clamped
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Run cross-model adversarial statement review or refutation.")
     p.add_argument("task_id", type=int)
-    p.add_argument("--pages", required=True, help="Page range A-B (e.g., 12-18).")
+    p.add_argument("--pages", default="", help="PDF page range A-B (e.g., 12-18).")
+    p.add_argument("--tex-lines", default="", help="TeX line range A-B (1-indexed inclusive, e.g., 1-120).")
     p.add_argument("--role", default="reviewer", choices=("reviewer", "refuter"))
     p.add_argument("--root", default=".")
     p.add_argument("--provider", default="")
     p.add_argument("--model", default="")
     p.add_argument("--effort", default="")
+    p.add_argument("--dry-run", action="store_true", help="Prepare audit directory and prompt without launching provider.")
     args = p.parse_args(argv)
+
+    if not args.pages and not args.tex_lines:
+        p.error("provide at least one of --pages A-B or --tex-lines A-B")
 
     root = Path(args.root).resolve()
     cfg = tomllib.loads((root / "config" / "project.toml").read_text(encoding="utf-8"))
@@ -70,7 +107,7 @@ def main(argv: list[str] | None = None) -> int:
     branch = task["branch"] or f"task/{args.task_id}"
     audit_dir = root / ".agent" / "audit" / f"{args.role}-task-{args.task_id}"
     shutil.rmtree(audit_dir, ignore_errors=True)
-    (audit_dir / "pages").mkdir(parents=True, exist_ok=True)
+    audit_dir.mkdir(parents=True, exist_ok=True)
 
     changed = subprocess.run(
         ["git", "diff", "--name-only", "--diff-filter=AM", f"main...{branch}", "--", f"{lib}/"],
@@ -85,17 +122,31 @@ def main(argv: list[str] | None = None) -> int:
         dst.write_text(blob, encoding="utf-8")
         listing.append(f"- `{dst.name}` (from `{rel}`)")
 
-    first_s, _, last_s = args.pages.partition("-")
-    last_s = last_s or first_s
-    paper_txt = subprocess.run([str(root / "scripts" / "paper.sh"), first_s, last_s], cwd=root, capture_output=True, text=True)
-    if paper_txt.returncode == 0:
-        (audit_dir / "paper.txt").write_text(paper_txt.stdout, encoding="utf-8")
-    pngs = subprocess.run([str(root / "scripts" / "paper.sh"), "--png", first_s, last_s], cwd=root, capture_output=True, text=True)
-    if pngs.returncode == 0:
-        for line in pngs.stdout.splitlines():
-            src = Path(line.strip())
-            if src.is_file():
-                shutil.copy2(src, audit_dir / "pages" / src.name)
+    input_bullets: list[str] = [f"- Task {args.task_id} on branch `{branch}`"]
+
+    if args.pages:
+        (audit_dir / "pages").mkdir(parents=True, exist_ok=True)
+        first_s, _, last_s = args.pages.partition("-")
+        last_s = last_s or first_s
+        paper_txt = subprocess.run([str(root / "scripts" / "paper.sh"), first_s, last_s], cwd=root, capture_output=True, text=True)
+        if paper_txt.returncode == 0:
+            (audit_dir / "paper.txt").write_text(paper_txt.stdout, encoding="utf-8")
+        pngs = subprocess.run([str(root / "scripts" / "paper.sh"), "--png", first_s, last_s], cwd=root, capture_output=True, text=True)
+        if pngs.returncode == 0:
+            for line in pngs.stdout.splitlines():
+                src = Path(line.strip())
+                if src.is_file():
+                    shutil.copy2(src, audit_dir / "pages" / src.name)
+        input_bullets.append(f"- Pages {args.pages}: `paper.txt` and `pages/*.png` in your working directory.")
+
+    actual_tex_range = ""
+    if args.tex_lines:
+        a, b = extract_tex_lines(root, cfg, args.tex_lines, audit_dir / "paper.tex")
+        actual_tex_range = f"{a}-{b}"
+        input_bullets.append(f"- TeX source (`paper.tex`, lines {actual_tex_range}) in your working directory.")
+
+    input_bullets.append("- Files under audit:\n" + ("\n".join(listing) or "- (none)"))
+    input_bullets.append(f"- Built main checkout (read-only): `{root}`")
 
     marker = f"FR-VERDICT-{secrets.token_hex(12)}"
     base_prompt = (root / "prompts" / f"{args.role}.md").read_text(encoding="utf-8")
@@ -103,15 +154,24 @@ def main(argv: list[str] | None = None) -> int:
     prompt = (
         f"{base_prompt}\n\n---\n\n"
         f"## Audit Inputs\n"
-        f"- Task {args.task_id} on branch `{branch}`\n"
-        f"- Pages {args.pages}: `paper.txt` and `pages/*.png` in your working directory.\n"
-        f"- Files under audit:\n" + ("\n".join(listing) or "- (none)") + "\n"
-        f"- Built main checkout (read-only): `{root}`\n\n"
+        + "\n".join(input_bullets)
+        + "\n\n"
         f"## Authentic Verdict Marker\n"
         f"At the end of `{out_name}`, place this exact one-time marker on its own line:\n"
         f"`{marker}`\n"
         f'followed immediately by a JSON object `{{"verdict": "...", "must_fix_count": N, "paper_findings": M}}`.\n'
     )
+    (audit_dir / "PROMPT.md").write_text(prompt, encoding="utf-8")
+
+    if args.dry_run:
+        print(json.dumps({
+            "dry_run": True,
+            "audit_dir": str(audit_dir),
+            "pages": args.pages,
+            "tex_lines": actual_tex_range,
+            "files": [p.name for p in sorted(audit_dir.iterdir())],
+        }, indent=2))
+        return 0
 
     spec, prov_cfg = load_role_config(root, args.role, args.provider, args.model, args.effort)
     adapter = get_adapter(spec.provider, prov_cfg)
@@ -136,6 +196,7 @@ def main(argv: list[str] | None = None) -> int:
         "provider": spec.provider,
         "model": spec.model,
         "pages": args.pages,
+        "tex_lines": actual_tex_range,
         "verdict": verdict_obj,
         "out_file": str(out_file),
     })

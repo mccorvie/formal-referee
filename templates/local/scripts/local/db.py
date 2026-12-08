@@ -316,6 +316,19 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("init")
     sub.add_parser("status")
     sub.add_parser("reap")
+
+    at = sub.add_parser("add-task", help="Enqueue a digest, proof, or custom task into SQLite.")
+    at.add_argument("--role", required=True, help="Worker role (e.g. digester, sweeper, prover, scout, porter).")
+    at.add_argument("--scope", default="section", help="Task scope type (e.g. section, file, cluster, decl).")
+    at.add_argument("--file", default="", help="Target repo-relative Lean file path (e.g. MyLib/Sec1.lean).")
+    at.add_argument("--decls", default="", help="Optional comma-separated declaration names.")
+    at.add_argument("--depth", type=int, default=0, help="Import depth for bottom-up ordering (default: 0).")
+    at.add_argument("--priority", type=int, default=100, help="Priority (lower runs first; default: 100).")
+    at.add_argument("--restate", action="store_true", help="Authorize statement/definition edits on this task.")
+    at.add_argument("--helper-prefix", default="", help="Optional private helper prefix for sharded sweeps.")
+    at.add_argument("--notes", default="", help="Integrator notes appended to .agent/PROMPT.md.")
+    at.add_argument("--json", action="store_true", help="Emit created task details as JSON.")
+
     args = p.parse_args(argv)
     root = Path(args.root).resolve()
     if args.cmd == "init":
@@ -334,6 +347,33 @@ def main(argv: list[str] | None = None) -> int:
             print(f"reaped {len(ids)} expired lease(s): {ids}")
         finally:
             conn.close()
+    elif args.cmd == "add-task":
+        init_db(root)
+        decls = [d.strip() for d in args.decls.split(",") if d.strip()] if args.decls else []
+        conn = connect(root)
+        try:
+            tid = create_task(
+                conn,
+                role=args.role,
+                scope_type=args.scope,
+                target_file=args.file,
+                target_decls=decls,
+                import_depth=args.depth,
+                priority=args.priority,
+                restate=args.restate,
+                helper_prefix=args.helper_prefix,
+                notes=args.notes,
+            )
+            row = dict(conn.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone())
+        finally:
+            conn.close()
+        if args.json:
+            print(json.dumps(row, indent=2))
+        else:
+            print(
+                f"created task {tid} (role={args.role}, scope={args.scope}, "
+                f"file={args.file or '-'}, depth={args.depth}, priority={args.priority})"
+            )
     return 0
 
 

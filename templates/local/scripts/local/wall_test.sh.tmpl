@@ -15,12 +15,38 @@ main() {
   rm -rf "$work"
   mkdir -p "$work"
 
-  # 1. Verify no remote named `upstream` when wall=true
+  # 1. Verify no remote named `upstream` and no external source paths when wall=true
   if grep -qE '^wall[[:space:]]*=[[:space:]]*true' "$root/config/project.toml" 2>/dev/null; then
     if git -C "$root" remote get-url upstream >/dev/null 2>&1; then
       echo "wall_test: FAILED: remote 'upstream' exists while wall=true" >&2
       exit 1
     fi
+    python3 - "$root" <<'PY'
+import os, sys, tomllib
+from pathlib import Path
+
+root = Path(sys.argv[1]).resolve()
+cfg = tomllib.loads((root / "config" / "project.toml").read_text(encoding="utf-8"))
+source = cfg.get("source") or {}
+bad = []
+for key in ("tex_path", "pdf_path", "transcription_dir"):
+    raw = str(source.get(key) or "").strip()
+    if not raw:
+        continue
+    exp = Path(os.path.expanduser(raw))
+    res = exp.resolve() if exp.is_absolute() else (root / exp).resolve()
+    if not res.is_relative_to(root):
+        bad.append((key, raw, res.name or "manuscript"))
+if bad:
+    for key, raw, base in bad:
+        print(
+            f"wall_test: FAILED: source.{key} = {raw!r} resolves outside {root} while wall=true.\n"
+            f"  bwrap mounts --tmpfs /home, so walled workers cannot read files outside the repo.\n"
+            f"  Fix: copy it into gitignored paper-local/{base} and set source.{key} = \"paper-local/{base}\" in config/project.toml.",
+            file=sys.stderr,
+        )
+    sys.exit(1)
+PY
   fi
 
   # 2. Verify bubblewrap isolates network, $HOME, /tmp, and keeps main read-only

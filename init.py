@@ -86,7 +86,7 @@ def copy_tree(src_root: Path, dest_root: Path, mapping: dict[str, str], dry_run:
     return written
 
 
-def init_git_and_db(dest: Path, mode: str, wall: bool) -> None:
+def init_git_and_db(dest: Path, mode: str, wall: bool, initial_commit: bool = True) -> None:
     if not (dest / ".git").exists():
         subprocess.run(["git", "init", "-q", "-b", "main"], cwd=dest, check=True)
     hooks_src = dest / "scripts" / "hooks"
@@ -102,6 +102,21 @@ def init_git_and_db(dest: Path, mode: str, wall: bool) -> None:
         db_script = dest / "scripts" / "local" / "db.py"
         if db_script.is_file():
             subprocess.run([sys.executable, str(db_script), "init"], cwd=dest, check=True)
+    if initial_commit:
+        has_head = subprocess.run(
+            ["git", "rev-parse", "--verify", "HEAD"], cwd=dest, capture_output=True
+        ).returncode == 0
+        if not has_head:
+            subprocess.run(["git", "add", "-A"], cwd=dest, check=True)
+            has_name = subprocess.run(["git", "config", "user.name"], cwd=dest, capture_output=True, text=True).stdout.strip()
+            has_email = subprocess.run(["git", "config", "user.email"], cwd=dest, capture_output=True, text=True).stdout.strip()
+            cmd = ["git"]
+            if not has_name:
+                cmd.extend(["-c", "user.name=formal-referee"])
+            if not has_email:
+                cmd.extend(["-c", "user.email=formal-referee@local"])
+            cmd.extend(["commit", "-q", "-m", "Initial formal-referee scaffold"])
+            subprocess.run(cmd, cwd=dest, check=True)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -116,6 +131,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--wall", action="store_true",
                    help="Enable strict privacy/offline wall defaults (local mode; private manuscripts).")
     p.add_argument("--no-git", action="store_true", help="Skip `git init` and hook installation.")
+    p.add_argument("--no-initial-commit", action="store_true", help="Initialize git without creating an initial commit.")
     p.add_argument("--force", action="store_true", help="Allow writing into an existing non-empty directory.")
     p.add_argument("--dry-run", action="store_true", help="Validate templates and print planned files without writing.")
     return p
@@ -185,7 +201,7 @@ def main(argv: list[str] | None = None) -> int:
                 sys.exit(f"error: unresolved placeholders in rendered {rel}: {sorted(set(leftover))}")
 
     if not args.no_git:
-        init_git_and_db(dest, args.mode, args.wall)
+        init_git_and_db(dest, args.mode, args.wall, initial_commit=not args.no_initial_commit)
 
     print(f"Scaffolded formal-referee project at {dest}")
     print(f"  mode:  {args.mode}" + (" (wall enabled)" if args.wall else ""))

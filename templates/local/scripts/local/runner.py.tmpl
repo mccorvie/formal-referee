@@ -525,8 +525,76 @@ def execute_task(
     return 0 if ok else 1
 
 
+def count_pending_tasks(root: Path, role: str = "") -> tuple[int, int]:
+    """Return `(pending_count, active_claimed_count)` for `role` (or all roles)."""
+    conn = db.connect(root)
+    now_ts = int(time.time())
+    try:
+        if role:
+            pend = conn.execute("SELECT COUNT(*) FROM tasks WHERE status = 'pending' AND role = ?", (role,)).fetchone()[0]
+        else:
+            pend = conn.execute("SELECT COUNT(*) FROM tasks WHERE status = 'pending'").fetchone()[0]
+        claimed = conn.execute(
+            "SELECT COUNT(*) FROM tasks WHERE status = 'claimed' AND lease_expires_at > ?", (now_ts,)
+        ).fetchone()[0]
+        return int(pend), int(claimed)
+    finally:
+        conn.close()
+
+
+def run_worker_loop(
+    root: Path,
+    *,
+    role: str = "",
+    provider_override: str = "",
+    model_override: str = "",
+    effort_override: str = "",
+    mode: str = "all",
+    dry_run: bool = False,
+    build_seed: bool = True,
+    max_tasks: int = 0,
+    poll_seconds: float = 15.0,
+) -> int:
+    """Continuously pull and execute pending tasks until none remain or `max_tasks` is reached."""
+    ran = 0
+    failures = 0
+    while max_tasks <= 0 or ran < max_tasks:
+        task = scheduler.pick_next_task(root, role=role)
+        if task is None:
+            pending, active = count_pending_tasks(root, role=role)
+            if pending == 0:
+                print(f"worker loop finished: {ran} task(s) executed ({failures} failed); no pending tasks remaining.")
+                return 0 if failures == 0 or ran > 0 else 0
+            if active == 0:
+                print(f"worker loop stopped: {pending} pending task(s) unclaimable (check paused flag or file locks).")
+                return 0
+            print(f"worker loop: {pending} pending task(s) temporarily blocked by {active} active worker(s); sleeping {poll_seconds:g}s...")
+            time.sleep(poll_seconds)
+            continue
+
+        tid = int(task["id"])
+        print(f"worker loop: starting task {tid} (role={task['role']}, file={task['target_file'] or '-'})")
+        rc = execute_task(
+            root,
+            tid,
+            provider_override=provider_override,
+            model_override=model_override,
+            effort_override=effort_override,
+            mode=mode,
+            dry_run=dry_run,
+            build_seed=build_seed,
+        )
+        ran += 1
+        if rc != 0:
+            failures += 1
+        if dry_run:
+            break
+    print(f"worker loop reached --max-tasks={max_tasks}: {ran} task(s) executed ({failures} failed).")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(description="Run one local formal-referee task.")
+    p = argparse.ArgumentParser(description="Run one (or a continuous loop of) local formal-referee task(s).")
     p.add_argument("target", help="Task ID or 'next'.")
     p.add_argument("--root", default=".")
     p.add_argument("--role", default="")
@@ -538,9 +606,37 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--resume", action="store_true")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--no-build-seed", action="store_true")
+    p.add_argument("--loop", action="store_true", help="Continuously execute claimable pending tasks (with target='next').")
+    p.add_argument("--max-tasks", type=int, default=0, help="Maximum tasks to execute in --loop mode (0 = unlimited).")
+    p.add_argument("--poll-seconds", type=float, default=15.0, help="Wait interval when pending tasks are blocked by active file locks.")
     args = p.parse_args(argv)
 
     root = Path(args.root).resolve()
+    mode = "all"
+    if args.setup:
+        mode = "setup"
+    elif args.handin:
+        mode = "handin"
+    elif args.resume:
+        mode = "resume"
+
+    if args.loop:
+        if args.target != "next":
+            print("error: --loop requires target 'next'", file=sys.stderr)
+            return 2
+        return run_worker_loop(
+            root,
+            role=args.role,
+            provider_override=args.provider,
+            model_override=args.model,
+            effort_override=args.effort,
+            mode=mode,
+            dry_run=args.dry_run,
+            build_seed=not args.no_build_seed,
+            max_tasks=args.max_tasks,
+            poll_seconds=args.poll_seconds,
+        )
+
     if args.target == "next":
         task = scheduler.pick_next_task(root, role=args.role)
         if task is None:
@@ -549,14 +645,6 @@ def main(argv: list[str] | None = None) -> int:
         tid = int(task["id"])
     else:
         tid = int(args.target)
-
-    mode = "all"
-    if args.setup:
-        mode = "setup"
-    elif args.handin:
-        mode = "handin"
-    elif args.resume:
-        mode = "resume"
 
     return execute_task(
         root,

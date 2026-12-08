@@ -21,10 +21,25 @@ python3 init.py \
 cd ~/formal-referee-rehearsal
 ```
 
-1. Point `config/project.toml` at your local manuscript PDF / TeX / transcription path and set `target_declarations` to the target theorem(s) of your chosen slice.
-2. Uncomment the pinned `mathlib` requirement in `lakefile.toml`, run `lake exe cache get`, and run `lake build RehearsalSlice Challenge Main` once on `main`.
-3. Verify the privacy & offline sandbox before launching any agent:
+(`init.py` automatically creates the initial scaffold commit on `main` so `git worktree` and `scripts/fr` work immediately.)
+
+1. **Stage manuscript sources inside `paper-local/` (required under `--wall`):**
+   Under `wall = true`, `bwrap` mounts an empty `--tmpfs /home`, so paths outside `$ROOT` (like `~/Downloads/manuscript.tex`) are unreadable inside walled worker sandboxes. Copy your local PDF/TeX files into gitignored `paper-local/` and reference them by relative path in `config/project.toml`:
    ```bash
+   mkdir -p paper-local
+   cp /path/to/manuscript.tex paper-local/manuscript.tex
+   # (and/or cp /path/to/manuscript.pdf paper-local/manuscript.pdf)
+   ```
+   Set `source.tex_path = "paper-local/manuscript.tex"` (and/or `source.pdf_path = "paper-local/manuscript.pdf"`) in `config/project.toml`.
+2. Uncomment the pinned `mathlib` requirement in `lakefile.toml`, run `lake exe cache get`, build once on `main`, and commit your configuration + `lake-manifest.json`:
+   ```bash
+   lake exe cache get
+   lake build RehearsalSlice Challenge Main
+   git add -A && git commit -m "Configure manuscript slice and pinned Mathlib"
+   ```
+3. Run `doctor` and verify the privacy & offline sandbox before launching any agent:
+   ```bash
+   scripts/fr doctor
    scripts/fr wall-test
    # Optional live check against Codex / agy:
    bash scripts/local/wall_test.sh --codex
@@ -36,12 +51,12 @@ cd ~/formal-referee-rehearsal
 
 ## 2. Phase 0 — Source Index, Shared Definitions & Standing Hypotheses
 
-1. Index the TeX source for numbered items, `\label`/`\ref` section dependencies, and standing-hypothesis phrases:
+1. Index the TeX source for numbered items, `\label`/`\ref` section dependencies, custom macros, and standing-hypothesis phrases:
    ```bash
-   python3 scripts/source/item_index.py /path/to/manuscript.tex --out .agent/source_index.json
+   python3 scripts/source/item_index.py paper-local/manuscript.tex --out .agent/source_index.json
    ```
-2. Populate `STANDING_HYPOTHESES.md` with every section-wide assumption, notation convention, and terminology choice found in your slice (verify against rendered page PNGs using `scripts/paper.sh --png A B`).
-3. Create `RehearsalSlice/Defs.lean` (`module`, `@[expose] public section`, using `def` + `inferInstanceAs` + characterizing lemmas rather than nested `abbrev`s) and `RehearsalSlice/Sec1_Imports.lean` (import wall).
+2. Populate `STANDING_HYPOTHESES.md` with every section-wide assumption, notation convention, and terminology choice found in your slice (verify against rendered page PNGs using `scripts/paper.sh --png A B` if a PDF is available).
+3. Create `RehearsalSlice/Defs.lean` (`module`, plain `public section` with selective `@[expose]` on unfolded `def`s, using `def` + `inferInstanceAs` + characterizing lemmas rather than nested `abbrev`s) and `RehearsalSlice/Sec1_Imports.lean` (import wall).
 4. Build and commit Phase 0 on `main`, then sync SQLite:
    ```bash
    lake build RehearsalSlice Challenge Main
@@ -53,13 +68,22 @@ cd ~/formal-referee-rehearsal
 
 ## 3. Phase 1 — Digest + Cross-Model Adversarial Review
 
-1. Create digest tasks in SQLite for your target section(s) (e.g., `§1` and `§4`), run `digester.md` workers, and land via `scripts/fr integrate`.
-2. For each digested section branch, run a **cross-model-family** statement reviewer against rendered page PNGs:
+1. Enqueue digest tasks into SQLite using `scripts/fr add-task`, run `digester` workers, and land via `scripts/fr integrate`:
    ```bash
-   scripts/fr review <task_id> --pages <A>-<B> --role reviewer
+   scripts/fr add-task --role digester --scope section --file RehearsalSlice/Sec1.lean --depth 1 --priority 10 --notes "Digest §E.1"
+   scripts/fr add-task --role digester --scope section --file RehearsalSlice/Sec4.lean --depth 2 --priority 20 --notes "Digest §E.4"
+   scripts/fr worker --role digester --provider codex --loop
    ```
-   Confirm `telemetry/reviews.jsonl` records a verified one-time random verdict marker (`FR-VERDICT-...`) and address every must-fix finding before starting proofs.
-3. If a reviewer flags a putative manuscript error, run a second independent reader (`--role refuter`) against the page PNGs before recording an erratum JSON in `errata/entries/`.
+2. For each digested section branch, run a **cross-model-family** statement reviewer against rendered page PNGs (PDF projects) or TeX line ranges (TeX-only projects):
+   ```bash
+   # PDF projects:
+   scripts/fr review <task_id> --pages <A>-<B> --role reviewer
+   # TeX-only projects (pdf_path = ""):
+   scripts/fr review <task_id> --tex-lines <A>-<B> --role reviewer
+   ```
+   Confirm `telemetry/reviews.jsonl` records a verified one-time random verdict marker (`FR-VERDICT-...`) and address every must-fix finding before landing (`scripts/fr integrate --apply`).
+3. If a reviewer flags a putative manuscript error, run a second independent reader (`--role refuter`) before recording an erratum JSON in `errata/entries/`.
+4. **Update `target_declarations` before starting Phase 2:** Replace the placeholder `target_declarations = ["RehearsalSlice.main_target"]` in `config/project.toml` (and update `Statements.lean` / `Challenge.lean` if desired) with the real headline theorem names from your digested sections, then re-run `scripts/fr sync` so `target_open` and `scripts/fr progress` track your actual target cutset.
 
 ---
 
@@ -69,17 +93,20 @@ cd ~/formal-referee-rehearsal
    ```bash
    scripts/fr phase flood
    scripts/fr sync
+   scripts/fr plan --chunk 10
    scripts/fr next
    ```
-2. Launch parallel cluster sweepers across independent files (one active worker per file by default; pass `--shard` only for huge files):
+2. Launch parallel continuous workers across independent files (one active worker per file by default; pass `--shard` to `scripts/fr plan` only for huge files):
    ```bash
-   # Terminal 1 (Codex)
-   scripts/fr sweep --provider codex
+   # Terminal 1 (Codex — pulls next claimable tasks continuously until queue drains)
+   scripts/fr worker --provider codex --loop
    # Terminal 2 (Antigravity CLI — auto-handles 5-hour quota waits with --continue)
-   scripts/fr sweep --provider agy
+   scripts/fr worker --provider agy --loop
+   # Or run a single sweeper task without looping:
+   scripts/fr sweep --provider codex
    ```
    Optional: run `scripts/runtime/machine_guard.sh` in a third terminal while parallel Lean builds run.
-3. Batch-integrate ready branches in topological order (one full build + automatic bounded Fixer loop + computed landing checks):
+3. Batch-integrate ready branches in topological order (one full build + automatic bounded Fixer loop + computed landing checks; saves `.agent/logs/last-build.log`):
    ```bash
    scripts/fr integrate --apply
    ```
@@ -99,7 +126,7 @@ python3 scripts/build_profile.py --root . --log .agent/logs/last-build.log
 ```
 
 Confirm:
-- `.formalizer/state.db` accurately separates `theorems_proved` (no local `sorry`) from `theorems_proved_outright` (zero transitive `sorryAx`).
+- `.formalizer/state.db` accurately separates `theorems_proved` (no local `sorry`) from `theorems_proved_outright` (zero transitive `sorryAx`), and tracks `target_open` for your real headline declarations.
 - `telemetry/runs.jsonl` records duration, token usage, exit code, and outcome for every worker run.
 - `ERRATA.md` is computed cleanly from `errata/entries/*.json` + Lean `Deps.lean` status, with every `Deviation:` docstring linked bidirectionally.
 - Static HTML progress dashboard opens in a browser and shows target dependency cutsets and outright-proved progress.

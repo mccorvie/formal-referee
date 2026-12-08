@@ -322,6 +322,33 @@ def check_sandbox_and_apparmor(pm: str, *, wall: bool, mode: str, uses_agy: bool
     return out
 
 
+def check_wall_source_paths(root: Path, cfg: dict) -> list[CheckResult]:
+    """Warn if configured source paths resolve outside `$ROOT` when `wall = true`."""
+    source = cfg.get("source") or {}
+    root_res = root.resolve()
+    out: list[CheckResult] = []
+    for key in ("tex_path", "pdf_path", "transcription_dir"):
+        raw = str(source.get(key) or "").strip()
+        if not raw:
+            continue
+        expanded = Path(os.path.expanduser(raw))
+        resolved = expanded.resolve() if expanded.is_absolute() else (root_res / expanded).resolve()
+        if not resolved.is_relative_to(root_res):
+            base = resolved.name or "manuscript"
+            out.append(CheckResult(
+                f"wall-source-{key}", "Sandbox & Offline Wall", "warn",
+                f"config/project.toml `source.{key}` ({raw!r}) resolves outside project root while `wall = true`",
+                detail="Under `wall = true`, `bwrap` mounts `--tmpfs /home`, so source files outside `$ROOT` are unreadable inside walled worker sandboxes.",
+                fix=f"Copy the source into gitignored `paper-local/` (e.g. `mkdir -p paper-local && cp {raw} paper-local/{base}`) and set `source.{key} = \"paper-local/{base}\"` in config/project.toml.",
+            ))
+        else:
+            out.append(CheckResult(
+                f"wall-source-{key}", "Sandbox & Offline Wall", "ok",
+                f"source.{key} ({raw!r}) resides inside project root (accessible under wall)",
+            ))
+    return out
+
+
 def check_crowd_tools(pm: str) -> list[CheckResult]:
     out: list[CheckResult] = []
     gh = find_bin("gh")
@@ -435,6 +462,8 @@ def run_doctor(
         results.extend(check_local_tools(pm))
     if resolved_wall or resolved_mode == "crowd" or platform.system().lower() == "linux":
         results.extend(check_sandbox_and_apparmor(pm, wall=resolved_wall, mode=resolved_mode, uses_agy=uses_agy, skip_live=skip_live_bwrap))
+    if resolved_wall:
+        results.extend(check_wall_source_paths(root, cfg))
     if resolved_mode == "crowd":
         results.extend(check_crowd_tools(pm))
     results.extend(check_providers(root, resolved_mode))

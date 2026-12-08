@@ -3,10 +3,12 @@
 #
 #   scripts/fr status                          show phase, theorem counts (proved & outright), tasks
 #   scripts/fr sync [--no-build]               sync Lean declarations into SQLite
+#   scripts/fr add-task --role R --file F ...  enqueue a digest, proof, or custom task into SQLite
 #   scripts/fr plan [--chunk N] [--file F]     plan bottom-up cluster sweep tasks
-#   scripts/fr sweep <file> [--chunk N]        plan & run a cluster sweep on one file
-#   scripts/fr run <id|next> [runner opts...]  run a task (supports --setup / --handin / --resume)
-#   scripts/fr review <id> --pages A-B         cross-model adversarial statement review / refutation
+#   scripts/fr sweep [<file>] [--chunk N] ...  plan+run one file, or run next sweeper task if no <file>
+#   scripts/fr worker [--loop] [--provider P]  run next claimable task(s) continuously until queue drains
+#   scripts/fr run <id|next> [runner opts...]  run a task (supports --setup / --handin / --resume / --loop)
+#   scripts/fr review <id> (--pages A-B | --tex-lines A-B)  cross-model statement review / refutation
 #   scripts/fr integrate [--apply]             batch-merge ready branches, build once, fix, check, land
 #   scripts/fr phase [digest|flood|tail|edition] show or switch active operational phase
 #   scripts/fr progress [--no-build]           rebuild static HTML progress map
@@ -23,8 +25,10 @@ cmd=${1:-status}
 case "$cmd" in
   status)    exec python3 "$root/scripts/local/db.py" --root "$root" status ;;
   sync)      exec python3 "$root/scripts/local/sync.py" --root "$root" "$@" ;;
+  add-task)  exec python3 "$root/scripts/local/db.py" --root "$root" add-task "$@" ;;
   plan)      exec python3 "$root/scripts/local/scheduler.py" --root "$root" plan-clusters "$@" ;;
   next)      exec python3 "$root/scripts/local/scheduler.py" --root "$root" next "$@" ;;
+  worker)    exec python3 "$root/scripts/local/runner.py" --root "$root" next "$@" ;;
   run)       exec python3 "$root/scripts/local/runner.py" --root "$root" "$@" ;;
   review)    exec python3 "$root/scripts/local/review.py" --root "$root" "$@" ;;
   integrate) exec python3 "$root/scripts/local/integrate.py" --root "$root" "$@" ;;
@@ -35,7 +39,10 @@ case "$cmd" in
   doctor)    exec python3 "$root/scripts/doctor.py" --root "$root" "$@" ;;
   wall-test) exec bash "$root/scripts/local/wall_test.sh" "$@" ;;
   sweep)
-    file=${1:?usage: scripts/fr sweep <file> [--chunk N] [runner opts...]}; shift
+    if [ $# -eq 0 ] || [[ "$1" == -* ]]; then
+      exec python3 "$root/scripts/local/runner.py" --root "$root" next --role sweeper "$@"
+    fi
+    file=$1; shift
     chunk_args=()
     if [ "${1:-}" = --chunk ]; then chunk_args=(--chunk "$2"); shift 2; fi
     out=$(python3 "$root/scripts/local/scheduler.py" --root "$root" plan-clusters --file "$file" "${chunk_args[@]}")
@@ -74,7 +81,7 @@ PY
     fi
     ;;
   -h|--help|help)
-    sed -n '2,18p' "$0"
+    sed -n '2,20p' "$0"
     ;;
   *)
     echo "fr: unknown command '$cmd' (run 'scripts/fr --help')" >&2

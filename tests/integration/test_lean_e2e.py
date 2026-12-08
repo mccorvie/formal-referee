@@ -244,6 +244,14 @@ class TestLeanE2E(unittest.TestCase):
         # Proving sec1_comm makes sec1_comm, sec2_diamond, AND main_target_from_lib proved outright!
         self.assertGreaterEqual(after["theorems_proved_outright"], before["theorems_proved_outright"] + 3)
 
+        # Verify integrate.py wrote .agent/logs/last-build.log & batch-1-build.log and build_profile.py parses it
+        last_log = lrepo / ".agent" / "logs" / "last-build.log"
+        batch_log = lrepo / ".agent" / "logs" / "batch-1-build.log"
+        self.assertTrue(last_log.is_file(), "integrate.py must write .agent/logs/last-build.log")
+        self.assertTrue(batch_log.is_file(), "integrate.py must write .agent/logs/batch-<id>-build.log")
+        bp = run([sys.executable, "scripts/build_profile.py", "--root", ".", "--log", str(last_log)], cwd=lrepo, check=True)
+        self.assertIn("Critical path:", bp.stdout)
+
         # Verify checks.py and progress dashboard render cleanly
         chk = run([sys.executable, "scripts/checks.py", "--work", "."], cwd=lrepo, check=True)
         self.assertIn("proved outright", chk.stdout)

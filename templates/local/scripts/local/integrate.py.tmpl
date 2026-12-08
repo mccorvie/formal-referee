@@ -219,9 +219,13 @@ def integrate_batch(
     fix_rounds = 0
     build_ok = False
     last_build_out = ""
+    logs_dir = root / ".agent" / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
     for rnd in range(max_fix_rounds + 1):
-        b = run(["lake", "build", lib, "Challenge", "Main"], cwd=batch_wt)
+        b = run(["lake", "build", "--no-ansi", lib, "Challenge", "Main"], cwd=batch_wt)
         last_build_out = b.stdout + b.stderr
+        (logs_dir / "last-build.log").write_text(last_build_out, encoding="utf-8")
+        (logs_dir / f"batch-{batch_id}-build.log").write_text(last_build_out, encoding="utf-8")
         if b.returncode == 0:
             build_ok = True
             break
