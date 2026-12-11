@@ -143,4 +143,4 @@ python3 -m unittest discover -s tests/unit -v
 python3 -m unittest tests/integration/test_lean_e2e.py -v
 ```
 
-See [docs/LESSONS_LEARNED.md](docs/LESSONS_LEARNED.md) for the engineering post-mortems behind every guardrail, and [tests/rehearsal/APPENDIX_E_TEST_RUNBOOK.md](tests/rehearsal/APPENDIX_E_TEST_RUNBOOK.md) for running a live multi-agent rehearsal.
+See [docs/LESSONS_LEARNED.md](docs/LESSONS_LEARNED.md) for the engineering post-mortems behind every guardrail, and [tests/rehearsal/TEST_RUNBOOK.md](tests/rehearsal/TEST_RUNBOOK.md) for running a live multi-agent rehearsal.
